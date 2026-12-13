@@ -1,14 +1,18 @@
 //! Real SQLx ledger behavior for the multi-user schema, on populated file databases.
 //!
-//! The default branch has applied 0001 (init) and 0003 (hygiene indexes). The durable pairing
-//! limiter (PR31) reserves 0004. This branch adds 0002 (users, which rebuilds five tables) and
-//! the additive forward repair 0005. SQLx applies any version it has not recorded, so the
-//! ledgers a deployment can be in are all upgraded by the same migration set; these tests
-//! build each ledger for real, fill it with data, upgrade it, and check what survived.
+//! The default branch has applied 0001 (init) and 0003 (hygiene indexes). 0004 (PR31) ships
+//! with this tree but its table is reserved: the live pairing and signup admission is 0009's
+//! `public_auth_limits`. The set also carries 0002 (users, which rebuilds five tables), the
+//! additive forward repair 0005 and the later multi-user migrations through 0017. SQLx applies
+//! any version it has not recorded, so the ledgers a deployment can be in are all upgraded by
+//! the same migration set; these tests build each ledger for real, fill it with data, upgrade
+//! it, and check what survived.
 
 use std::borrow::Cow;
+use std::io;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bread_tracker_server::db;
@@ -16,6 +20,35 @@ use sha2::{Digest, Sha384};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
+
+/// Writes a tracing subscriber's output into memory so a test can assert on the log.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl CapturedLog {
+    fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
 
 const I1: &str = "11111111-1111-4111-8111-111111111111";
 const I2: &str = "22222222-2222-4222-8222-222222222222";
@@ -58,7 +91,7 @@ fn migrator(versions: &[i64], with_0004: bool) -> Migrator {
         .filter(|x| versions.contains(&x.version))
         .cloned()
         .collect();
-    if with_0004 {
+    if with_0004 && !versions.contains(&4) {
         list.push(Migration::new(
             4,
             Cow::Borrowed("pair rate limits"),
@@ -72,10 +105,10 @@ fn migrator(versions: &[i64], with_0004: bool) -> Migrator {
     m
 }
 
-/// Every migration this branch ships, plus PR31's 0004: the tree after both are integrated.
+/// Every migration this tree ships: PR31's limiter 0004 is embedded, so the integrated set is
+/// exactly what a fresh installation applies.
 fn combined() -> Migrator {
-    let all: Vec<i64> = embedded().migrations.iter().map(|m| m.version).collect();
-    migrator(&all, true)
+    embedded()
 }
 
 async fn open(path: &Path) -> SqlitePool {
@@ -220,6 +253,100 @@ async fn assert_upgraded_and_intact(pool: &SqlitePool) {
             .await
             .unwrap();
     assert_eq!(item, ("Read".to_string(), 15, Some(5000), 3));
+    // TRACK-65: the column is additive, and every item that predates it has no lower bound.
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'created_on'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(pool, "SELECT COUNT(*) FROM items WHERE created_on IS NULL").await,
+        3,
+        "pre-existing items must keep no lower bound"
+    );
+    // TRACK-55: every item that predates the family schema was made by its owner, and no
+    // per-item permission override is set. Both columns are additive.
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'created_by'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'permission_override'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM items WHERE created_by = user_id"
+        )
+        .await,
+        3,
+        "the backfill gives every existing item its owner as creator"
+    );
+    assert_eq!(
+        scalar(pool, "SELECT COUNT(*) FROM items WHERE created_by IS NULL").await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM items WHERE permission_override IS NOT NULL"
+        )
+        .await,
+        0,
+        "an existing item uses the link default by default"
+    );
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('items') WHERE \"table\" = 'users' AND \"from\" = 'created_by' AND on_delete = 'SET NULL'"
+        )
+        .await,
+        1,
+        "deleting a creator must clear provenance, never cascade into the child's item"
+    );
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'family_links'"
+        )
+        .await,
+        1
+    );
+    for table in ["family_codes", "family_code_attempts"] {
+        assert_eq!(
+            scalar(
+                pool,
+                &format!(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
+                )
+            )
+            .await,
+            1,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        scalar(pool, "SELECT COUNT(*) FROM family_codes").await,
+        0,
+        "an upgrade creates no family codes"
+    );
+    assert_eq!(
+        scalar(pool, "SELECT COUNT(*) FROM family_code_attempts").await,
+        0,
+        "an upgrade creates no per-code budgets"
+    );
     let dev: (String, Option<String>, i64, i64) = sqlx::query_as(
         "SELECT name, fcm_token, created_at, last_seen FROM devices WHERE token_hash = 'tok-1'",
     )
@@ -263,6 +390,13 @@ async fn assert_upgraded_and_intact(pool: &SqlitePool) {
         "items_user_seq",
         "completions_user_seq",
         "users_name_key",
+        "items_user_created_by_seq",
+        "family_links_child",
+        "family_codes_expires_at",
+        "family_codes_child",
+        "family_code_attempts_window",
+        "family_alerts_pending",
+        "family_alerts_child",
         REPAIR_INDEX,
     ] {
         assert!(names.contains(&idx.to_string()), "{idx} missing: {names:?}");
@@ -283,6 +417,23 @@ async fn assert_upgraded_and_intact(pool: &SqlitePool) {
         scalar(
             pool,
             "SELECT COUNT(*) FROM pragma_foreign_key_list('items') WHERE \"table\" = 'users' AND on_delete = 'CASCADE'"
+        )
+        .await,
+        1
+    );
+    // TRACK-61: the alert queue exists with its full column set and the dedupe key.
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM pragma_table_info('family_alerts')"
+        )
+        .await,
+        7
+    );
+    assert_eq!(
+        scalar(
+            pool,
+            "SELECT COUNT(*) FROM pragma_index_list('family_alerts') WHERE \"unique\" = 1"
         )
         .await,
         1
@@ -351,7 +502,10 @@ fn published_migration_files_keep_their_checksums() {
     assert_eq!(checksum_of(SQL_0004), SHA_0004);
     // Versions are unique and strictly increasing; nothing collides with 0004.
     let versions: Vec<i64> = m.migrations.iter().map(|x| x.version).collect();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(
+        versions,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    );
 }
 
 #[tokio::test]
@@ -365,8 +519,8 @@ async fn upgrade_from_0001_only() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
-        false,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        true,
     );
     assert_upgraded_and_intact(&pool).await;
 }
@@ -410,8 +564,8 @@ async fn upgrade_from_0001_and_0003_restores_the_hygiene_indexes_0002_dropped() 
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
-        false,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        true,
     );
     assert_upgraded_and_intact(&pool).await;
 }
@@ -427,7 +581,7 @@ async fn upgrade_from_0001_0003_and_0004() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -448,7 +602,7 @@ async fn upgrade_from_0001_and_0004_without_0003() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -465,8 +619,8 @@ async fn upgrade_from_the_published_pr43_head_0001_and_0002() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
-        false,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        true,
     );
     assert_upgraded_and_intact(&pool).await;
 }
@@ -482,8 +636,45 @@ async fn upgrade_from_0001_0002_0003_in_that_order() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
-        false,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        true,
+    );
+    assert_upgraded_and_intact(&pool).await;
+}
+
+#[tokio::test]
+async fn upgrading_a_pre_family_database_backfills_creator_and_leaves_override_null() {
+    // TRACK-55: a real file database from before 0015 gets the new columns in place. Every
+    // existing row keeps its owner as creator and no override, so nothing changes for it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("family-upgrade.db");
+    deployed(&path, &[3], false).await;
+    let pool = db::connect_with_migrator(&url(&path), None, &embedded())
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM items WHERE created_by = user_id"
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM items WHERE permission_override IS NULL"
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'items_user_created_by_seq'"
+        )
+        .await,
+        1
     );
     assert_upgraded_and_intact(&pool).await;
 }
@@ -497,7 +688,7 @@ async fn fresh_database_gets_the_whole_set_in_version_order() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         true,
     );
     let names = index_names(&pool).await;
@@ -563,8 +754,13 @@ async fn reopening_after_close_retries_while_a_writer_holds_the_lock() {
     // both halves here: a writer holds the write lock past the 5s connection busy timeout
     // while the reopen runs, so an unretried open fails, then a loop exercises the ordinary
     // close/reopen path.
+    //
+    // TRACK-121: pass the busy timeout explicitly. The loaded CI job sets
+    // BREADTRACKER_BUSY_TIMEOUT_MS=30000 for the whole suite, and reading it here let the first
+    // open wait out the hold, so the retry was no longer exercised in CI.
     use sqlx::Connection;
 
+    let busy_timeout = Duration::from_secs(5);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("locked.db");
     deployed(&path, &[3], false).await;
@@ -586,18 +782,36 @@ async fn reopening_after_close_retries_while_a_writer_holds_the_lock() {
         .unwrap();
 
     let release = tokio::spawn(async move {
-        // Longer than the 5s busy_timeout, so the first open attempt cannot wait it out.
+        // Longer than the explicit 5s busy_timeout, so the first open attempt cannot wait it out.
         tokio::time::sleep(Duration::from_millis(5_600)).await;
         sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
     });
 
-    let reopened = db::connect_with_migrator(&url(&path), None, &embedded()).await;
+    // Capture the open path's warning. `set_default` is thread-local and `#[tokio::test]` uses
+    // a current-thread runtime, so this sees this test's retry without a global subscriber.
+    let log = CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _capture = tracing::subscriber::set_default(subscriber);
+
+    let reopened =
+        db::connect_with_migrator_and_busy_timeout(&url(&path), None, &embedded(), busy_timeout)
+            .await;
     release.await.unwrap();
+    assert!(
+        log.contents()
+            .contains("database is busy while opening; retrying"),
+        "the reopen must exercise the open-path BUSY retry; log:\n{}",
+        log.contents()
+    );
     let pool = reopened.expect(
         "a reopen racing a held write lock must retry SQLITE_BUSY, not fail the second start",
     );
     let expected = ledger(&pool).await;
-    assert_eq!(expected.len(), 11);
+    assert_eq!(expected.len(), 17);
     close_pool(pool).await;
 
     for round in 0..24 {
@@ -610,33 +824,30 @@ async fn reopening_after_close_retries_while_a_writer_holds_the_lock() {
 }
 
 #[tokio::test]
-async fn this_branch_alone_refuses_a_database_that_already_ran_0004() {
-    // PR43 without PR31's migration cannot adopt a database that recorded 0004: SQLx reports
-    // the missing version and the server refuses to start instead of guessing. This is why
-    // the stack must integrate the limiter's 0004 before (or with) this branch.
+async fn a_database_that_already_ran_0004_is_adopted_by_the_integrated_migration_set() {
+    // PR43 plus the separately published PR31 limiter: the ledger records 0001, 0003 and 0004.
+    // Now that 0004 ships in this tree, the same start applies 0002, 0005 and every later
+    // version through 0017, keeping the recorded 0004 checksum and its table untouched.
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("needs0004.db");
+    let path = dir.path().join("adopts0004.db");
     deployed(&path, &[3], true).await;
-    let err = db::connect_with_migrator(&url(&path), None, &embedded())
+    let pool = db::connect_with_migrator(&url(&path), None, &embedded())
         .await
-        .expect_err("must refuse")
-        .to_string();
-    assert!(err.contains("4"), "{err}");
-    // Nothing was changed by the refusal: still the 0001+0003+0004 ledger with legacy tables.
-    let pool = open(&path).await;
+        .unwrap();
+    assert_ledger(
+        &ledger(&pool).await,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        true,
+    );
     assert_eq!(
-        scalar(
-            &pool,
-            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'user_id'"
-        )
-        .await,
+        scalar(&pool, "SELECT COUNT(*) FROM pair_rate_limits").await,
         0
     );
     assert_eq!(
-        scalar(&pool, "SELECT COUNT(*) FROM _sqlx_migrations").await,
+        scalar(&pool, "SELECT COUNT(*) FROM items WHERE user_id = 1").await,
         3
     );
-    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM items").await, 3);
+    assert_upgraded_and_intact(&pool).await;
 }
 
 #[tokio::test]
@@ -736,7 +947,7 @@ async fn a_failed_0002_rolls_back_completely_and_a_retry_succeeds() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -751,12 +962,12 @@ async fn a_failed_0005_keeps_the_0002_result_and_a_retry_completes_the_repair() 
     let err = db::connect_with_migrator(&url(&path), None, &failing_at(embedded(), 5)).await;
     assert!(err.is_err());
 
-    // 0002 committed in its own transaction. 0005 left nothing behind: no name_key column,
-    // no partial index, nothing recorded.
+    // 0002 committed in its own transaction. 0004 also ran; 0005 left nothing behind: no
+    // name_key column, no partial index, nothing recorded for itself.
     let pool = open(&path).await;
     assert_eq!(
         ledger(&pool).await.iter().map(|r| r.0).collect::<Vec<_>>(),
-        vec![1, 2, 3]
+        vec![1, 2, 3, 4]
     );
     assert_eq!(
         scalar(
@@ -778,8 +989,8 @@ async fn a_failed_0005_keeps_the_0002_result_and_a_retry_completes_the_repair() 
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
-        false,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        true,
     );
     assert_upgraded_and_intact(&pool).await;
 }
@@ -840,7 +1051,7 @@ async fn upgrade_like_6f9986e(path: &Path, with_0004: bool) {
 }
 
 #[tokio::test]
-async fn a_database_already_upgraded_by_6f9986e_receives_only_the_new_0006() {
+async fn a_database_already_upgraded_by_6f9986e_receives_0004_and_later_migrations() {
     for (name, then, with_0004) in [
         ("a", vec![], false),
         ("b", vec![3], false),
@@ -863,17 +1074,21 @@ async fn a_database_already_upgraded_by_6f9986e_receives_only_the_new_0006() {
         );
         close_pool(pool).await;
 
-        let m = if with_0004 { combined() } else { embedded() };
+        let m = embedded();
         let pool = db::connect_with_migrator(&url(&path), None, &m)
             .await
             .unwrap();
         let after = ledger(&pool).await;
-        // Every existing migration is untouched; guard/settings/invites/admission are additive.
-        assert_eq!(after.len(), before.len() + 7, "{name}");
+        // Every recorded row is untouched (same versions and checksums); the integrated
+        // deployment adds every missing version through 0017.
+        assert_eq!(
+            after.iter().map(|r| r.0).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            "{name}"
+        );
         for row in &before {
             assert!(after.contains(row), "{name}: {row:?} changed");
         }
-        assert_eq!(after.last().unwrap().0, 12);
         assert_upgraded_and_intact(&pool).await;
     }
 }
@@ -890,7 +1105,7 @@ async fn a_failed_0006_keeps_everything_before_it_and_a_retry_completes() {
     let pool = open(&path).await;
     assert_eq!(
         ledger(&pool).await.iter().map(|r| r.0).collect::<Vec<_>>(),
-        vec![1, 2, 3, 5]
+        vec![1, 2, 3, 4, 5]
     );
     // 0006 changed nothing: the 0005 rename trigger is still the one in place.
     assert_eq!(
@@ -905,8 +1120,8 @@ async fn a_failed_0006_keeps_everything_before_it_and_a_retry_completes() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
-        false,
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        true,
     );
     assert_upgraded_and_intact(&pool).await;
 }
@@ -1003,7 +1218,7 @@ async fn experimental_neutral_timezone_0005_is_rejected_without_rewriting_data()
 }
 
 #[tokio::test]
-async fn already_published_upstream_0006_gets_only_settings0007_with_values_preserved() {
+async fn already_published_upstream_0006_gets_0004_and_settings0007_with_values_preserved() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upstream.db");
     deployed(&path, &[2, 3, 5, 6], false).await;
@@ -1012,11 +1227,13 @@ async fn already_published_upstream_0006_gets_only_settings0007_with_values_pres
     close_pool(pool).await;
     let pool = db::connect(&url(&path)).await.unwrap();
     let after = ledger(&pool).await;
-    assert_eq!(after.len(), before.len() + 6);
+    assert_eq!(
+        after.iter().map(|r| r.0).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    );
     for row in before {
         assert!(after.contains(&row));
     }
-    assert_eq!(after.last().unwrap().0, 12);
     assert_upgraded_and_intact(&pool).await;
     let second = bread_tracker_server::users::create(&pool, "New user", false)
         .await

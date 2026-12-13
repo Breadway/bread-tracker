@@ -5,6 +5,16 @@ use serde::{Deserialize, Serialize};
 
 pub const KINDS: [&str; 3] = ["chore", "habit", "todo"];
 
+/// Permission levels a family link or item override can hold. The database enforces the same
+/// list; clients never set the link default or item override through `/sync`, so these are
+/// validated whenever a family route changes them.
+pub const PERMISSIONS: [&str; 3] = ["complete_only", "complete_and_reschedule", "full"];
+
+/// Whether `level` is one of the three accepted permission values.
+pub fn valid_permission(level: &str) -> bool {
+    PERMISSIONS.contains(&level)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Item {
     pub id: String,
@@ -18,6 +28,29 @@ pub struct Item {
     pub active: bool,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
+    /// The day the item was created, `YYYY-MM-DD`, in the creator's local date.
+    ///
+    /// Additive on the wire. Missing means "no lower bound", which is how every item that
+    /// predates TRACK-65 is stored, so upgrading changes no existing stats. The server records
+    /// the first value it sees and never overwrites it (see `store::UserDb::apply_push`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_on: Option<String>,
+    /// The user who created this item. Server-set provenance: a client's value is ignored,
+    /// and an item created through the normal sync path is attributed to its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<i64>,
+    /// An item-level permission override. NULL means the family link's default applies.
+    /// Server-set; a client's value is ignored by the sync upsert, and family routes validate
+    /// it against [`PERMISSIONS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_override: Option<String>,
+    /// The permission the child actually has for this item: the override when set, otherwise
+    /// the active link's default. Read-only and computed by the server after the rows are
+    /// fetched, so it never participates in the sync write or the `(user_id, seq)` pull query.
+    /// Absent for the user's own items and for items whose parent link is not active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub effective_permission: Option<String>,
     #[serde(default)]
     pub seq: i64,
 }
@@ -38,7 +71,9 @@ fn bad(msg: &str) -> String {
 }
 
 impl Item {
-    pub fn validate(&self) -> Result<(), String> {
+    /// `today` is the server's current UTC date; a client's local creation date can be at most
+    /// one day ahead of it.
+    pub fn validate(&self, today: NaiveDate) -> Result<(), String> {
         uuid::Uuid::parse_str(&self.id).map_err(|_| bad("item id must be a uuid"))?;
         if !KINDS.contains(&self.kind.as_str()) {
             return Err(bad("item kind must be chore, habit or todo"));
@@ -57,6 +92,16 @@ impl Item {
             NaiveDate::parse_from_str(d, "%Y-%m-%d")
                 .map_err(|_| bad("due_date must be YYYY-MM-DD"))?;
         }
+        if let Some(c) = &self.created_on {
+            let date = NaiveDate::parse_from_str(c, "%Y-%m-%d")
+                .map_err(|_| bad("created_on must be YYYY-MM-DD"))?;
+            let (y, m, d) = EARLIEST_COMPLETION_DATE;
+            if date < NaiveDate::from_ymd_opt(y, m, d).unwrap()
+                || date > today + chrono::Duration::days(MAX_CREATED_ON_DAYS_AHEAD)
+            {
+                return Err(bad("created_on is out of range"));
+            }
+        }
         if !(0..=1000).contains(&self.points) {
             return Err(bad("points must be 0 to 1000"));
         }
@@ -69,6 +114,8 @@ impl Item {
 pub const MAX_COMPLETION_DAYS_AHEAD: i64 = 7;
 /// Nothing in this app predates this, so an earlier date is a bug or garbage.
 pub const EARLIEST_COMPLETION_DATE: (i32, u32, u32) = (2020, 1, 1);
+/// A client's local date can be ahead of the server's UTC date by its offset, but no further.
+pub const MAX_CREATED_ON_DAYS_AHEAD: i64 = 1;
 
 impl Completion {
     /// `today` is the server's current UTC date.
@@ -87,8 +134,23 @@ impl Completion {
     }
 }
 
+/// One item row the child's sync was not allowed to change. The row was not written, so the
+/// client must revert to `item` (the stored server state) instead of retrying the edit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefusedItem {
+    pub id: String,
+    /// The wire field names that the effective permission did not allow.
+    pub fields: Vec<String>,
+    /// The stored server row, so the client can revert without a second round trip. Optional so
+    /// an older or partial server response is still parseable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Item>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SyncRequest {
+    #[serde(default)]
+    pub epoch: Option<String>,
     #[serde(default)]
     pub since: i64,
     #[serde(default)]
@@ -99,8 +161,15 @@ pub struct SyncRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SyncResponse {
+    /// Database generation. Missing remains compatible with older servers and clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
     pub cursor: i64,
     pub items: Vec<Item>,
     pub completions: Vec<Completion>,
+    /// Additive: item rows the caller's family permission refused. Old clients ignore the
+    /// field; new clients revert the named rows and never retry them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedItem>,
     pub server_time: i64,
 }

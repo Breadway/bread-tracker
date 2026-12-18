@@ -1,4 +1,5 @@
-//! TRACK-57: authorization for parent writes and for a child's edits of parent-created items.
+//! TRACK-57 authorization for parent writes and for a child's edits of parent-created items,
+//! completed as the TRACK-63 isolation matrix.
 //!
 //! The tests are deliberately written so that removing a `created_by = caller`, `status =
 //! 'active'`, or stored-field comparison would make one of them fail. They cover the parent
@@ -612,6 +613,8 @@ async fn complete_only_refuses_every_item_field_but_accepts_completions() {
         (json!({"remind_time": "09:00"}), "remind_time"),
         (json!({"active": false}), "active"),
         (json!({"points": 999}), "points"),
+        (json!({"kind": "habit"}), "kind"),
+        (json!({"sort": 9}), "sort"),
         (json!({"deleted_at": 12345}), "deleted_at"),
     ] {
         let (status, body) =
@@ -1204,4 +1207,229 @@ async fn parent_routes_accept_and_clear_a_permission_override() {
     bad["permission_override"] = json!("bogus");
     let (status, _) = create_item(&h, &parent, child_id, bad).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// TRACK-63: the parent's own authenticated routes are scoped to the parent's account, so
+/// none of them can be used to read the child's private items, completions, settings or
+/// stats, even with an active link.
+#[tokio::test]
+async fn parent_own_routes_never_expose_child_data() {
+    let h = harness().await;
+    let (child_id, child) = user_with_token(&h, "Kid").await;
+    let (_parent_id, parent) = user_with_token(&h, "Parent").await;
+    active_link(&h, &child, &parent).await;
+    create_item(
+        &h,
+        &parent,
+        child_id,
+        create_body(P1, "chore", "Assigned", 10),
+    )
+    .await;
+    let (status, body) =
+        sync_batch(&h, &child, json!({"items": [row(1_000, "Private", 100)]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    completion(&h, &child, OWN, &today()).await;
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/settings",
+        Some(&child),
+        Some(json!({"timezone": "Europe/Berlin"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The parent's own sync pull contains neither the assigned item (it lives under the
+    // child) nor anything private.
+    let (status, body) = call(&h.app, "GET", "/sync?since=0", Some(&parent), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"], json!([]), "{body}");
+    assert_eq!(body["completions"], json!([]), "{body}");
+
+    // The parent's own stats are the parent's own (zero), never the child's.
+    let (status, body) = call(&h.app, "GET", "/stats", Some(&parent), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["xp"], 0);
+
+    // The parent's export is the parent's account only: no private item id or name, and
+    // not the child's timezone anywhere in it.
+    let (status, body) = call(&h.app, "GET", "/export", Some(&parent), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["account"]["name"], "Parent");
+    let text = body.to_string();
+    assert!(!text.contains(OWN), "export leaked the private item id");
+    assert!(
+        !text.contains("Private"),
+        "export leaked the private item name"
+    );
+    assert!(!text.contains(P1), "export leaked the assigned item id");
+    assert!(
+        !text.contains("Europe/Berlin"),
+        "export leaked the child settings"
+    );
+}
+
+/// TRACK-63: a family code is bound to the child who issued it. Redeeming it creates a
+/// pending link to that child only; another child cannot accept it, guessing link ids
+/// confirms nothing, and being linked to one child grants nothing over another.
+#[tokio::test]
+async fn a_family_code_only_links_to_the_child_who_issued_it() {
+    let h = harness().await;
+    let (kid1_id, kid1) = user_with_token(&h, "Kid One").await;
+    let (kid2_id, kid2) = user_with_token(&h, "Kid Two").await;
+    let (_parent_id, parent) = user_with_token(&h, "Parent").await;
+
+    let code = issue(&h, &kid1).await;
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/family/links",
+        Some(&parent),
+        Some(json!({"code": code})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let link = body["id"].as_i64().unwrap();
+    assert_eq!(
+        body["other_name"], "Kid One",
+        "the pending link must name the issuing child"
+    );
+    assert_eq!(body["direction"], "parent");
+
+    // The other child is not a party to the link: accepting it is a 404 and it does not
+    // appear in their link list.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/family/links/{link}/accept"),
+        Some(&kid2),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, body) = call(&h.app, "GET", "/family/links", Some(&kid2), None).await;
+    assert_eq!(body["links"], json!([]), "{body}");
+
+    // Guessed link ids confirm nothing to either party.
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        "/family/links/999999",
+        Some(&parent),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        set_default(&h, &parent, 999_999, "full").await,
+        StatusCode::NOT_FOUND
+    );
+
+    // The pending link grants nothing over the other child either.
+    assert_eq!(
+        create_item(
+            &h,
+            &parent,
+            kid2_id,
+            create_body(P1, "chore", "Wrong kid", 10)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(children(&h, &parent).await.1["children"], json!([]));
+
+    // The issuing child accepts, and only that child becomes linked.
+    accept(&h, &kid1, link).await;
+    let (_, body) = children(&h, &parent).await;
+    let children: Vec<i64> = body["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["user_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(children, vec![kid1_id]);
+}
+
+/// TRACK-63 mutation seam: the `status = 'active'` filters in `permission_for`, the
+/// child's pull (`apply_effective_permissions`) and the sync enforcement query are load
+/// bearing. Put a link into revoked-without-clearing state by hand (a state the revoke
+/// route never leaves behind, because it also clears provenance): if any of those filters
+/// were dropped, the pull would show a permission and the child's edit would be refused.
+#[tokio::test]
+async fn inactive_link_filters_are_load_bearing_for_pull_and_enforcement() {
+    let h = harness().await;
+    let (child_id, child) = user_with_token(&h, "Kid").await;
+    let (parent_id, parent) = user_with_token(&h, "Parent").await;
+    let (link, _, _) = active_link(&h, &child, &parent).await;
+    create_item(&h, &parent, child_id, create_body(P1, "chore", "Bins", 10)).await;
+
+    assert_eq!(
+        family::permission_for(&h.state.db, parent_id, child_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("complete_only")
+    );
+
+    sqlx::query("UPDATE family_links SET status = 'revoked' WHERE id = ?")
+        .bind(link)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        family::permission_for(&h.state.db, parent_id, child_id)
+            .await
+            .unwrap(),
+        None,
+        "permission_for must ignore a revoked link"
+    );
+    assert_eq!(
+        family::assigned_items(&h.state.db, parent_id, child_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        family::active_children(&h.state.db, parent_id)
+            .await
+            .unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        family::active_parents(&h.state.db, child_id).await.unwrap(),
+        vec![]
+    );
+
+    // The pull carries no effective permission for the item.
+    let (status, body) = call(&h.app, "GET", "/sync?since=0", Some(&child), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pulled = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == P1)
+        .expect("the item itself stays on the child's list");
+    assert!(
+        pulled.get("effective_permission").is_none(),
+        "a revoked link must not project a permission: {pulled}"
+    );
+
+    // And enforcement does not apply: with no active link the item behaves as the child's
+    // own, so the edit is accepted rather than refused.
+    let stored = stored_item(&h, child_id, P1).await;
+    assert_eq!(stored.created_by, Some(parent_id));
+    let (status, body) = sync_batch(
+        &h,
+        &child,
+        json!({"items": [edit(&stored, json!({"name": "Kid's bins"}))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.get("refused").is_none(),
+        "a revoked link must not refuse child edits: {body}"
+    );
+    assert_eq!(stored_item(&h, child_id, P1).await.name, "Kid's bins");
 }

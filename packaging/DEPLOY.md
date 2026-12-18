@@ -456,6 +456,16 @@ Without `--user`, `pair` makes a code for the admin. Users add their own second 
 
 Send an invite code and the server address to the new person through a private channel, then give them `docs/ONBOARDING.md`: it covers installing the APK, joining with the invite, adding a second device, and what you as the server owner can see.
 
+## Family links
+
+Family links need no extra configuration, keys or services, and there is no server-wide switch to turn them off: the routes are authenticated like everything else and grant nothing without a child-accepted link. Operationally, the pieces to know are these:
+
+- A link starts with a child-issued code (`POST /family/code`, hashed at rest, single use, 15 minute expiry, rate limited per code and per source) and becomes active only when the child accepts. Pending and revoked links grant no access at all, and a child id with no active link answers 404 rather than 403.
+- Parents assign through the dedicated `/family/children` routes, never through their own `/sync`. Their reads return only items they created for that child, with completions and assigned-item XP; never the child's own items, settings, devices, tokens or full statistics.
+- `family list` and `family revoke ID` (above) are the owner override. Revoking ends the parent's access in the same transaction; items the parent assigned stay on the child's list as the child's own, with provenance cleared. Either party can also unlink from the app.
+- Completion alerts are off unless the parent enables them per link. Alert payloads are built from assigned item names only and go only to the parent's own devices.
+- Backups treated as sensitive anyway should stay that way: the replica holds every user's items, completions, settings, device push tokens, link roster and hashed codes. As with all other data, you as the server owner can read and export everything stored, linked families included; a family link changes nothing about owner access. If a parent account is disabled, its writes and alerts stop with every other authenticated route, and nothing is deleted.
+
 ## Limits
 
 The defaults suit a small shared server (20 users, 2000 items and 50000 completions each, 10 devices each, 120 requests a minute per device). Change them in `.env` with `BREADTRACKER_MAX_USERS`, `BREADTRACKER_MAX_ITEMS_PER_USER`, `BREADTRACKER_MAX_COMPLETIONS_PER_USER`, `BREADTRACKER_MAX_DEVICES_PER_USER` and `BREADTRACKER_REQUESTS_PER_MINUTE`. The existing deployment is well below them. To stop someone without deleting their data: `user disable NAME` (and `user enable NAME`).

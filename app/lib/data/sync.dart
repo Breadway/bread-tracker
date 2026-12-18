@@ -197,6 +197,46 @@ class SyncEngine {
       }
     }
 
+    if (preflight['full_resync'] == true) {
+      // TRACK-73: the server pruned tombstones below our cursor, so this page is the whole
+      // retained snapshot. Apply it, drop clean local rows it no longer contains (pruned
+      // deletions), keep dirty rows for the guarded push below, and adopt its cursor so the
+      // next exchange is incremental again.
+      if (!await _applySnapshot(
+        preflight,
+        storeGeneration,
+        generation,
+        server,
+      )) {
+        return SyncStatus.unpaired;
+      }
+      final keepItems = {
+        for (final row
+            in (preflight['items'] as List).cast<Map<String, dynamic>>())
+          row['id'] as String,
+      };
+      final keepCompletions = {
+        for (final row
+            in (preflight['completions'] as List).cast<Map<String, dynamic>>())
+          '${row['item_id']}\u001f${row['date']}',
+      };
+      await db.transaction(() async {
+        if (!_isCurrent(generation, storeGeneration, server)) return;
+        await db.deleteCleanItemsNotIn(keepItems);
+        await db.deleteCleanCompletionsNotIn(keepCompletions);
+      });
+      if (!_isCurrent(generation, storeGeneration, server)) {
+        return SyncStatus.unpaired;
+      }
+      if (!await store.setCursorIfGeneration(
+        serverCursor,
+        storeGeneration,
+        expectedServer: server,
+      )) {
+        return SyncStatus.unpaired;
+      }
+    }
+
     return _pushDirtyBatches(
       epoch: serverEpoch,
       startCursor: store.cursor,

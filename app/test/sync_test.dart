@@ -27,6 +27,8 @@ class FakeServer {
   String epoch = 'epoch-1';
   bool supportsEpoch = true;
   bool disconnectAfterFirstRequest = false;
+  // TRACK-73: highest seq pruned on the server; a client cursor below it resyncs.
+  int horizon = 0;
   bool firstRequest = false;
 
   /// Item ids the server refuses, mapped to the wire field names it names back.
@@ -122,16 +124,19 @@ class FakeServer {
     // A cursor past the database cursor means the snapshot rolled back, so the
     // server returns everything instead of an empty delta.
     final rolledBack = since > seq;
+    final fullResync = since > 0 && since < horizon;
     return {
       'cursor': seq,
       'epoch': epoch,
+      if (fullResync) 'full_resync': true,
+      if (fullResync) 'horizon': horizon,
       'items':
-          (rolledBack
+          (rolledBack || fullResync
                   ? items.values
                   : items.values.where((i) => i['seq'] > since))
               .toList(),
       'completions':
-          (rolledBack
+          (rolledBack || fullResync
                   ? comps.values
                   : comps.values.where((c) => c['seq'] > since))
               .toList(),
@@ -310,6 +315,60 @@ void main() {
       );
     },
   );
+
+  test('full resync drops clean pruned rows and keeps dirty rows', () async {
+    final server = FakeServer();
+    final (db, sync, _) = await device(server);
+    await db.upsertItem(
+      ItemsCompanion.insert(
+        id: id1,
+        kind: 'chore',
+        name: 'Old',
+        points: 10,
+        updatedAt: 1000,
+        dirty: const Value(true),
+      ),
+    );
+    await db.setCompletion(id1, '2026-10-19', true, 2000);
+    expect(await sync.sync(), SyncStatus.idle);
+    expect(
+      await (db.select(db.items)..where((t) => t.dirty.equals(true))).get(),
+      isEmpty,
+    );
+    final cursor = server.seq;
+    expect(cursor, greaterThan(0));
+
+    // The server prunes both rows after acknowledgement: they vanish from its snapshot and
+    // the horizon moves past this client's cursor.
+    server.items.remove(id1);
+    server.comps.clear();
+    server.horizon = cursor + 1;
+
+    // A dirty local edit made before reconnecting must survive the resync and push.
+    await db.upsertItem(
+      ItemsCompanion.insert(
+        id: id2,
+        kind: 'habit',
+        name: 'Keep',
+        points: 15,
+        updatedAt: 3000,
+        dirty: const Value(true),
+      ),
+    );
+    expect(await sync.sync(), SyncStatus.idle);
+    final items = await db.select(db.items).get();
+    expect(
+      items,
+      hasLength(1),
+      reason: 'clean pruned item dropped, dirty item kept',
+    );
+    expect(items.single.id, id2);
+    expect(
+      await db.select(db.completions).get(),
+      isEmpty,
+      reason: 'clean pruned completion dropped',
+    );
+  });
 
   test('offline keeps rows dirty; auth loss reports unpaired', () async {
     final server = FakeServer()..down = true;

@@ -500,6 +500,35 @@ class AppDb extends _$AppDb {
         .write(const CompletionsCompanion(dirty: Value(true)));
   }
 
+  /// TRACK-73 forced full resync: delete clean local rows the server snapshot does not
+  /// contain. Those are deletions pruned on the server after their tombstones were
+  /// acknowledged, so the snapshot legitimately omits them. Dirty rows are kept: they are
+  /// unsynced local edits and the push that follows is guarded server-side.
+  Future<void> deleteCleanItemsNotIn(Set<String> keepIds) async {
+    final rows = await (select(
+      items,
+    )..where((t) => t.dirty.equals(false))).get();
+    for (final row in rows) {
+      if (!keepIds.contains(row.id)) {
+        await (delete(items)..where((t) => t.id.equals(row.id))).go();
+      }
+    }
+  }
+
+  Future<void> deleteCleanCompletionsNotIn(Set<String> keepKeys) async {
+    final rows = await (select(
+      completions,
+    )..where((t) => t.dirty.equals(false))).get();
+    for (final row in rows) {
+      if (!keepKeys.contains('${row.itemId}\u001f${row.date}')) {
+        await (delete(completions)..where(
+              (t) => t.itemId.equals(row.itemId) & t.date.equals(row.date),
+            ))
+            .go();
+      }
+    }
+  }
+
   /// Apply a remote snapshot row only when it is newer than the local row. Dirty status
   /// is not a freshness indicator: already-synced phone data can be newer than a backup.
   Future<void> upsertItemIfNewer(ItemsCompanion incoming) async {

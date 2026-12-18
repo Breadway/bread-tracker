@@ -180,5 +180,21 @@ pub struct SyncResponse {
     pub scored_through: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scored_perfect_days: Vec<String>,
+    /// TRACK-73: true when this page is a forced full resync. The caller's cursor is below
+    /// the user's pruning horizon, so an incremental page would omit tombstones already
+    /// pruned on the server; the rows returned here are the whole retained snapshot instead.
+    /// Clients that understand the flag replace clean local rows absent from the snapshot
+    /// with it (dirty rows are kept and pushed, where the server refused-row guard applies).
+    /// Additive: old clients ignore it and keep merging by last-write-wins.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full_resync: bool,
+    /// TRACK-73: the highest seq pruned for this user, present once anything was pruned.
+    /// Additive and informational for old clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<i64>,
     pub server_time: i64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

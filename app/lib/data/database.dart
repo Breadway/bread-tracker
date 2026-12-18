@@ -1,6 +1,8 @@
 import 'package:drift/drift.dart';
 import 'package:drift_flutter/drift_flutter.dart';
 
+import '../rules.dart';
+
 part 'database.g.dart';
 
 @DataClassName('ItemRow')
@@ -106,14 +108,43 @@ class FamilyLinks extends Table {
   Set<Column> get primaryKey => {id};
 }
 
+/// TRACK-112: one row per date that has been scored perfect and frozen. Dates at or before
+/// the watermark in [ScoredState] that have no row here scored not perfect.
+@DataClassName('ScoredPerfectDayRow')
+class ScoredPerfectDays extends Table {
+  TextColumn get date => text()();
+
+  @override
+  Set<Column> get primaryKey => {date};
+}
+
+/// TRACK-112: the scored watermark (singleton row id 1). Null means nothing has been scored
+/// yet on this device, so every date still scores live.
+@DataClassName('ScoredStateRow')
+class ScoredState extends Table {
+  IntColumn get id => integer()();
+  TextColumn get scoredThrough => text().nullable()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
 @DriftDatabase(
-  tables: [Items, Completions, AssignedItems, AssignedCompletions, FamilyLinks],
+  tables: [
+    Items,
+    Completions,
+    AssignedItems,
+    AssignedCompletions,
+    FamilyLinks,
+    ScoredPerfectDays,
+    ScoredState,
+  ],
 )
 class AppDb extends _$AppDb {
   AppDb([QueryExecutor? e]) : super(e ?? driftDatabase(name: 'tracker'));
 
   @override
-  int get schemaVersion => 4;
+  int get schemaVersion => 5;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -124,18 +155,31 @@ class AppDb extends _$AppDb {
       if (from < 2) {
         await m.addColumn(items, items.createdOn);
       }
-      // 2 -> 3: TRACK-59 adds the family cache. It starts empty and fills from the server,
-      // so single users see no change.
+      // Schema 3 was claimed by two interim builds that never shipped together: the
+      // family tables (TRACK-59, landed as schema 3, then provenance columns as
+      // schema 4) and the scored-day tables (TRACK-112, this branch). user_version
+      // alone cannot tell a v3-family device from a v3-scored device, so every step
+      // below is existence-guarded and the final step re-ensures all of them. Paths
+      // v2 -> 5, v3-family -> 5, v4 -> 5 and v3-scored -> 5 all converge on the full
+      // schema instead of failing on duplicate or missing tables.
       if (from < 3) {
-        await m.createTable(assignedItems);
-        await m.createTable(assignedCompletions);
-        await m.createTable(familyLinks);
+        // 2 -> 3 (family variant): empty until the first family refresh.
+        await _ensureFamilyTables(m);
       }
-      // 3 -> 4: TRACK-60 stores item provenance from the server so assigned items can be
-      // labelled and their editors restricted. Existing rows stay null (own items).
       if (from < 4) {
-        await m.addColumn(items, items.createdBy);
-        await m.addColumn(items, items.effectivePermission);
+        // 3 -> 4: provenance columns. Existing rows stay null (own items).
+        await _ensureProvenanceColumns(m);
+      }
+      if (from < 5) {
+        // 4 -> 5: the scored perfect-day record (TRACK-112). It starts empty with
+        // no watermark, so history keeps scoring live until the first freeze (or
+        // the server's scored record arriving on sync) settles it under the
+        // definitions stored now, which is what the old rules compute today. The
+        // ensures also cover a v3-scored device, which skipped the steps above: it
+        // already has these tables and receives the family ones here instead.
+        await _ensureFamilyTables(m);
+        await _ensureProvenanceColumns(m);
+        await _ensureScoredTables(m);
       }
     },
   );
@@ -269,6 +313,144 @@ class AppDb extends _$AppDb {
         dirty: Value(r.dirty),
       );
 
+  Future<bool> _tableExists(String name) async {
+    final rows = await customSelect(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+      variables: [Variable.withString(name)],
+    ).get();
+    return rows.isNotEmpty;
+  }
+
+  Future<bool> _columnExists(String column) async {
+    final rows = await customSelect("PRAGMA table_info(items)").get();
+    return rows.any((r) => r.read<String>('name') == column);
+  }
+
+  Future<void> _ensureFamilyTables(Migrator m) async {
+    if (!await _tableExists('assigned_items')) {
+      await m.createTable(assignedItems);
+    }
+    if (!await _tableExists('assigned_completions')) {
+      await m.createTable(assignedCompletions);
+    }
+    if (!await _tableExists('family_links')) {
+      await m.createTable(familyLinks);
+    }
+  }
+
+  Future<void> _ensureProvenanceColumns(Migrator m) async {
+    if (!await _columnExists('created_by')) {
+      await m.addColumn(items, items.createdBy);
+    }
+    if (!await _columnExists('effective_permission')) {
+      await m.addColumn(items, items.effectivePermission);
+    }
+  }
+
+  Future<void> _ensureScoredTables(Migrator m) async {
+    if (!await _tableExists('scored_perfect_days')) {
+      await m.createTable(scoredPerfectDays);
+    }
+    if (!await _tableExists('scored_state')) {
+      await m.createTable(scoredState);
+    }
+  }
+
+  Stream<List<ScoredPerfectDayRow>> watchScoredPerfectDays() =>
+      select(scoredPerfectDays).watch();
+
+  Stream<String?> watchScoredThrough() =>
+      select(scoredState)
+          .watch()
+          .map((rows) => rows.isEmpty ? null : rows.first.scoredThrough);
+
+  Future<String?> scoredThrough() async {
+    final row = await (select(
+      scoredState,
+    )..where((t) => t.id.equals(1))).getSingleOrNull();
+    return row?.scoredThrough;
+  }
+
+  Future<Set<String>> scoredPerfectDaysSet() async {
+    final rows = await select(scoredPerfectDays).get();
+    return {for (final r in rows) r.date};
+  }
+
+  /// Freeze every ended day after the watermark under the definitions stored right now
+  /// (TRACK-112). Callers must run this before applying an item definition edit locally, so
+  /// the edit cannot rescore a day that already ended. Late ticks are already stored as
+  /// completions, so they still count in the evaluation. Idempotent per day: once the
+  /// watermark sits at yesterday there is nothing to do.
+  Future<void> freezeEndedPerfectDays(DateTime today) => transaction(() async {
+    final through = await scoredThrough();
+    final yesterday = fmtDay(today.subtract(const Duration(days: 1)));
+    final todayStr = fmtDay(today);
+    if (through != null && through.compareTo(yesterday) >= 0) return;
+    final itemRows = await select(items).get();
+    final compRows = await select(completions).get();
+    final live = computeStats(
+      [
+        for (final i in itemRows)
+          RItem(
+            id: i.id,
+            kind: i.kind,
+            weekdays: i.weekdays,
+            points: i.points,
+            active: i.active,
+            deleted: i.deletedAt != null,
+            createdOn: i.createdOn,
+          ),
+      ],
+      [
+        for (final c in compRows)
+          RCompletion(c.itemId, c.date, deleted: c.deletedAt != null),
+      ],
+      today,
+    );
+    for (final d in live.perfectDays) {
+      if ((through == null || d.compareTo(through) > 0) &&
+          d.compareTo(todayStr) < 0) {
+        await into(scoredPerfectDays)
+            .insertOnConflictUpdate(ScoredPerfectDaysCompanion(date: Value(d)));
+      }
+    }
+    await _setScoredThrough(yesterday);
+  });
+
+  /// Merge the server's scored record (TRACK-112). The server is authoritative for dates at
+  /// or before its watermark, so local rows there are replaced; dates beyond it that this
+  /// device froze offline keep their local rows until the server scores them too. Runs in the
+  /// caller's transaction when there is one (sync applies it inside its snapshot transaction),
+  /// so it deliberately does not open its own.
+  Future<void> applyScoredPerfectDays(
+    List<String> perfect,
+    String through,
+  ) async {
+    final existing = await select(scoredPerfectDays).get();
+    for (final r in existing) {
+      if (r.date.compareTo(through) <= 0) {
+        await (delete(
+          scoredPerfectDays,
+        )..where((t) => t.date.equals(r.date))).go();
+      }
+    }
+    for (final d in perfect) {
+      if (d.compareTo(through) <= 0) {
+        await into(scoredPerfectDays)
+            .insertOnConflictUpdate(ScoredPerfectDaysCompanion(date: Value(d)));
+      }
+    }
+    final current = await scoredThrough();
+    if (current == null || through.compareTo(current) > 0) {
+      await _setScoredThrough(through);
+    }
+  }
+
+  Future<void> _setScoredThrough(String through) => into(scoredState)
+      .insertOnConflictUpdate(
+        ScoredStateCompanion(id: const Value(1), scoredThrough: Value(through)),
+      );
+
   Future<void> upsertItem(ItemsCompanion c) =>
       into(items).insertOnConflictUpdate(c);
 
@@ -353,14 +535,16 @@ class AppDb extends _$AppDb {
   }
 
   /// Delete every local item and completion (used when signing out and wiping the phone).
-  /// The family cache goes too: it belongs to the signed-in account and must never surface
-  /// under a different one.
+  /// The family cache and scored record go too: they belong to the signed-in account and
+  /// must never surface under a different one.
   Future<void> clearAll() => transaction(() async {
     await delete(completions).go();
     await delete(items).go();
     await delete(assignedCompletions).go();
     await delete(assignedItems).go();
     await delete(familyLinks).go();
+    await delete(scoredPerfectDays).go();
+    await delete(scoredState).go();
   });
 
   Future<void> softDeleteItem(String id, int now) =>

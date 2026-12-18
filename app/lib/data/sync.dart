@@ -278,6 +278,7 @@ class SyncEngine {
           in (snapshot['completions'] as List).cast<Map<String, dynamic>>()) {
         await db.upsertCompletionIfNewer(_compCompanion(row));
       }
+      await _mergeScored(snapshot);
     });
     return _isCurrent(generation, storeGeneration, server);
   }
@@ -432,6 +433,7 @@ class SyncEngine {
               .join(', ');
           refusalMessage = 'Some changes were refused: $parts';
         }
+        await _mergeScored(res);
       });
       cursor = res['cursor'] as int;
       if (!await store.setCursorIfGeneration(
@@ -532,6 +534,18 @@ class SyncEngine {
     if (batchItems.isNotEmpty || batchCompletions.isNotEmpty || !yielded) {
       yield _RestoreBatch(batchItems, batchCompletions);
     }
+  }
+
+  /// Apply the server's scored perfect-day record (TRACK-112) inside the caller's
+  /// transaction. An older server omits both fields; then local scoring is untouched and the
+  /// device keeps its own freeze.
+  Future<void> _mergeScored(Map<String, dynamic> res) async {
+    final through = res['scored_through'] as String?;
+    if (through == null) return;
+    final perfect =
+        (res['scored_perfect_days'] as List?)?.cast<String>() ??
+        const <String>[];
+    await db.applyScoredPerfectDays(perfect, through);
   }
 
   Map<String, dynamic> _itemJson(ItemRow i) => {

@@ -436,8 +436,231 @@ pub(crate) async fn apply_item_ledger(
     Ok(())
 }
 
+/// TRACK-112 scored state: `(seeded, watermark)` from `stats_state`, or `None` when this
+/// database predates migration 0018 (a partial-migrator test database), in which case there is
+/// nothing to freeze and every date scores live exactly as before.
+async fn scored_watermark_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<Option<(bool, Option<NaiveDate>)>, sqlx::Error> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stats_perfect_day')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !present {
+        return Ok(None);
+    }
+    let row: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT perfect_seeded, perfect_through FROM stats_state WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(Some(match row {
+        Some((seeded, through)) => (seeded != 0, through.as_deref().and_then(xp::parse)),
+        // No state row yet: unseeded, and the freeze below will seed it.
+        None => (false, None),
+    }))
+}
+
+/// The full scored record for one user: seeded flag, watermark and the dates that scored
+/// perfect. `None` only on a database without migration 0018.
+pub(crate) async fn scored_state_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<Option<(bool, Option<NaiveDate>, std::collections::BTreeSet<String>)>, sqlx::Error> {
+    let Some((seeded, through)) = scored_watermark_on(conn, user_id).await? else {
+        return Ok(None);
+    };
+    let dates: Vec<String> = sqlx::query_scalar(STATS_PERFECT_SQL)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(Some((seeded, through, dates.into_iter().collect())))
+}
+
+/// The scored record as the sync wire sends it: `(through, perfect dates)`, both empty when
+/// the account is unseeded or the database predates migration 0018.
+pub(crate) async fn scored_response_record(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<(Option<String>, Vec<String>), sqlx::Error> {
+    if let Some((true, through, perfect)) = scored_state_on(conn, user_id).await? {
+        return Ok((
+            through.map(|d| d.format("%Y-%m-%d").to_string()),
+            perfect.into_iter().collect(),
+        ));
+    }
+    Ok((None, Vec::new()))
+}
+
+/// Whether a write ending on `today` (the user's local date) must freeze ended days first:
+/// the account is unseeded, or the watermark has not reached yesterday yet.
+pub(crate) async fn scored_freeze_needed(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    today: NaiveDate,
+) -> Result<bool, sqlx::Error> {
+    Ok(match scored_watermark_on(conn, user_id).await? {
+        Some((seeded, through)) => !seeded || through.is_none_or(|t| t < today - Duration::days(1)),
+        None => false,
+    })
+}
+
+/// Score every ended date after the watermark exactly once and persist the perfect ones
+/// (TRACK-112).
+///
+/// Called at the end of a write transaction, after the batch's completions are in the ledger
+/// (late-arriving ticks for an ended day still count) but with item definitions viewed as they
+/// were before the write: `pre_write_items` holds the stored rows of items this write changed,
+/// and those replace the just-written definitions for the evaluation. A weekday edit,
+/// deactivation or delete that arrives after a day ended therefore cannot rescore that day in
+/// either direction. Dates with no live completions cannot be perfect and need no evaluation;
+/// the watermark jumping past them records that. The cost is one pass over the candidate dates
+/// (distinct completion dates after the watermark), paid at most once per day per user because
+/// the watermark then sits at yesterday.
+pub(crate) async fn freeze_ended_days(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    today: NaiveDate,
+    pre_write_items: &HashMap<String, Item>,
+) -> Result<(), sqlx::Error> {
+    let Some((seeded, through)) = scored_watermark_on(conn, user_id).await? else {
+        return Ok(());
+    };
+    let yesterday = today - Duration::days(1);
+    if seeded && through.is_some_and(|t| t >= yesterday) {
+        return Ok(());
+    }
+    let today_s = today.format("%Y-%m-%d").to_string();
+    let mut sql =
+        String::from("SELECT DISTINCT date FROM stats_item_date WHERE user_id = ? AND date < ?");
+    if let Some(t) = through {
+        sql.push_str(" AND date > ?");
+        let after = t.format("%Y-%m-%d").to_string();
+        let candidates: Vec<String> = sqlx::query_scalar(&sql)
+            .bind(user_id)
+            .bind(&today_s)
+            .bind(after)
+            .fetch_all(&mut *conn)
+            .await?;
+        return freeze_candidates(
+            conn,
+            user_id,
+            seeded,
+            yesterday,
+            candidates,
+            pre_write_items,
+        )
+        .await;
+    }
+    let candidates: Vec<String> = sqlx::query_scalar(&sql)
+        .bind(user_id)
+        .bind(&today_s)
+        .fetch_all(&mut *conn)
+        .await?;
+    freeze_candidates(
+        conn,
+        user_id,
+        seeded,
+        yesterday,
+        candidates,
+        pre_write_items,
+    )
+    .await
+}
+
+async fn freeze_candidates(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    seeded: bool,
+    yesterday: NaiveDate,
+    candidates: Vec<String>,
+    pre_write_items: &HashMap<String, Item>,
+) -> Result<(), sqlx::Error> {
+    // Seeding an account that predates the freeze must not seal dates it has no candidates
+    // for yet: a fresh database seeds with no history, and the first push can still carry a
+    // whole past history. So a seed advances the watermark only to the latest date it actually
+    // evaluated (or leaves it unset when there was nothing to evaluate); a normal freeze, by
+    // contrast, settles everything up to yesterday because the account is in steady state and
+    // an ended day with no completions is settled not-perfect.
+    let through_new = if seeded {
+        Some(yesterday)
+    } else {
+        candidates.iter().filter_map(|d| xp::parse(d)).max()
+    };
+    // The definition view: items as stored now, with the pre-write rows of changed items put
+    // back, so this write's own definition edits cannot rescore an ended day.
+    let stored: Vec<Item> =
+        sqlx::query_as::<_, Item>(&format!("SELECT {ITEM_COLS} FROM items WHERE user_id = ?"))
+            .bind(user_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut view: HashMap<String, Item> = stored.into_iter().map(|i| (i.id.clone(), i)).collect();
+    for (id, item) in pre_write_items {
+        view.insert(id.clone(), item.clone());
+    }
+    for date_s in candidates {
+        let Some(day) = xp::parse(&date_s) else {
+            continue;
+        };
+        let done: HashSet<String> = sqlx::query_scalar(
+            "SELECT item_id FROM stats_item_date WHERE user_id = ? AND date = ?",
+        )
+        .bind(user_id)
+        .bind(&date_s)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        let scheduled: Vec<&Item> = view
+            .values()
+            .filter(|i| {
+                xp::scheduled_on_parts(
+                    &i.kind,
+                    i.weekdays,
+                    i.active,
+                    i.deleted_at.is_some(),
+                    i.created_on.as_deref(),
+                    day,
+                )
+            })
+            .collect();
+        if !scheduled.is_empty() && scheduled.iter().all(|i| done.contains(&i.id)) {
+            sqlx::query("INSERT OR IGNORE INTO stats_perfect_day (user_id, date) VALUES (?, ?)")
+                .bind(user_id)
+                .bind(&date_s)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    let through_s = through_new.map(|d| d.format("%Y-%m-%d").to_string());
+    let updated = sqlx::query(
+        "UPDATE stats_state SET perfect_seeded = 1, perfect_through = ?
+         WHERE user_id = ?",
+    )
+    .bind(&through_s)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        sqlx::query(
+            "INSERT INTO stats_state (user_id, built, perfect_seeded, perfect_through)
+             VALUES (?, 0, 1, ?)",
+        )
+        .bind(user_id)
+        .bind(&through_s)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Base XP, day and schedule queries. Kept as constants so `/stats` and its query-plan test
 /// execute exactly the same statements.
+const STATS_PERFECT_SQL: &str =
+    "SELECT date FROM stats_perfect_day WHERE user_id = ? ORDER BY date";
 const STATS_XP_SQL: &str = "SELECT COALESCE((SELECT xp_base FROM stats_user WHERE user_id = ?), 0)";
 const STATS_DAYS_SQL: &str =
     "SELECT date, done_scheduled FROM stats_day WHERE user_id = ? ORDER BY date";
@@ -568,6 +791,25 @@ impl UserDb {
         // legacy NULL, so a later push can never move the day an item starts counting toward
         // perfect days and retroactively rescore history.
         let first_seen = first_seen_date(&mut tx, self.user_id).await?;
+        // TRACK-112: if this write is the first since a day ended, capture the pre-write item
+        // definitions so the ended day can be frozen under them at the end of the transaction,
+        // after this batch's completions (possibly late ticks) are in the ledger.
+        let scored_today = xp::parse(&first_seen);
+        let freeze_needed = match scored_today {
+            Some(day) => scored_freeze_needed(&mut tx, self.user_id, day).await?,
+            None => false,
+        };
+        let pre_write_items: HashMap<String, Item> = if freeze_needed {
+            let stored: Vec<Item> = sqlx::query_as::<_, Item>(&format!(
+                "SELECT {ITEM_COLS} FROM items WHERE user_id = ?"
+            ))
+            .bind(self.user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            stored.into_iter().map(|i| (i.id.clone(), i)).collect()
+        } else {
+            HashMap::new()
+        };
         let mut refused = Vec::new();
         // A child may have several active parents; resolve each parent's default once.
         let mut link_defaults: HashMap<i64, Option<String>> = HashMap::new();
@@ -846,6 +1088,11 @@ impl UserDb {
             }
         }
 
+        if freeze_needed {
+            if let Some(day) = scored_today {
+                freeze_ended_days(&mut tx, self.user_id, day, &pre_write_items).await?;
+            }
+        }
         tx.commit().await?;
         Ok(refused)
     }
@@ -882,6 +1129,11 @@ impl UserDb {
                 .bind(cursor)
                 .fetch_all(&mut *tx)
                 .await?;
+        // TRACK-112: the scored record rides every response in the same snapshot, so the
+        // client settles past days exactly as the server does. Unseeded accounts send no
+        // watermark and the client keeps scoring live, as with a pre-freeze server.
+        let (scored_through, scored_perfect_days) =
+            scored_response_record(&mut tx, self.user_id).await?;
         tx.commit().await?;
         Ok(SyncResponse {
             epoch: None,
@@ -889,6 +1141,8 @@ impl UserDb {
             items,
             completions,
             refused: Vec::new(),
+            scored_through,
+            scored_perfect_days,
             server_time: now_ms(),
         })
     }
@@ -1001,16 +1255,40 @@ impl UserDb {
             .fetch_all(&mut *tx)
             .await?;
 
+        // TRACK-112: dates at or before the scored watermark are settled by the persisted
+        // record, never by the current schedule ledger, so an edit after the day ended cannot
+        // revoke or create the bonus. An unseeded account (before the one-time seed) scores
+        // live, exactly as it did before the upgrade.
+        let (scored_seeded, scored_through, scored_perfect) =
+            scored_state_on(&mut tx, self.user_id)
+                .await?
+                .unwrap_or_default();
         let mut perfect_days = Vec::new();
         for (date, done) in days {
             let Some(day) = xp::parse(&date) else {
                 continue;
             };
-            let weekday = day.weekday().num_days_from_monday() as usize;
-            let on_date = scheduled[weekday] - excluded_on(weekday, day);
-            if done > 0 && done == on_date {
+            let settled = scored_seeded && scored_through.is_some_and(|through| day <= through);
+            let perfect = if settled {
+                scored_perfect.contains(&date)
+            } else {
+                let weekday = day.weekday().num_days_from_monday() as usize;
+                let on_date = scheduled[weekday] - excluded_on(weekday, day);
+                done > 0 && done == on_date
+            };
+            if perfect {
                 perfect_days.push(date);
             }
+        }
+        if scored_seeded {
+            // A scored perfect day can outlive its ledger candidate row (its item was
+            // deleted), so union the persisted set in.
+            for date in &scored_perfect {
+                if !perfect_days.contains(date) {
+                    perfect_days.push(date.clone());
+                }
+            }
+            perfect_days.sort();
         }
 
         let mut streaks = BTreeMap::new();
@@ -1070,6 +1348,7 @@ impl UserDb {
             STATS_SCHEDULE_SQL,
             STATS_SCHEDULE_CREATED_SQL,
             STATS_HABITS_SQL,
+            STATS_PERFECT_SQL,
         ] {
             let rows: Vec<(i64, i64, i64, String)> =
                 sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -1187,7 +1466,44 @@ impl UserDb {
         .bind(self.user_id)
         .execute(&mut *tx)
         .await?;
+        // TRACK-112: a rebuild recomputes the live ledger but never rewrites scored days.
+        // Dates no write has frozen yet are scored now under the current definitions, which
+        // is also the one-time seed for an account that predates migration 0018.
+        let today_s = first_seen_date(&mut tx, self.user_id).await?;
+        if let Some(day) = xp::parse(&today_s) {
+            freeze_ended_days(&mut tx, self.user_id, day, &HashMap::new()).await?;
+        }
         tx.commit().await
+    }
+
+    /// Seed (or advance) this user's scored perfect days from retained history.
+    ///
+    /// The one-time upgrade path: every ended date is evaluated under the definitions stored
+    /// right now, which is exactly what the pre-TRACK-112 rules computed, so seeding changes
+    /// no existing score. Already-scored dates are untouched, so this is a no-op for an
+    /// account whose watermark is current.
+    pub async fn seed_scored_perfect_days(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+            .bind(self.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !exists {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let today_s = first_seen_date(&mut tx, self.user_id).await?;
+        if let Some(day) = xp::parse(&today_s) {
+            freeze_ended_days(&mut tx, self.user_id, day, &HashMap::new()).await?;
+        }
+        tx.commit().await
+    }
+
+    /// This user's scored record `(through, perfect dates)` for tests and exports.
+    /// `(None, [])` on a database without migration 0018 or before seeding.
+    pub async fn scored_record(&self) -> Result<(Option<String>, Vec<String>), sqlx::Error> {
+        let mut conn = self.db.acquire().await?;
+        scored_response_record(&mut conn, self.user_id).await
     }
 
     /// Items the scheduler can remind about, instead of loading every row each tick.

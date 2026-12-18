@@ -171,5 +171,14 @@ pub struct SyncResponse {
     /// field; new clients revert the named rows and never retry them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<RefusedItem>,
+    /// TRACK-112: every date up to and including `scored_through` has been scored exactly once,
+    /// and `scored_perfect_days` are the ones that scored perfect. Sent with every response so
+    /// both sides score past days identically; a date at or before the watermark that is absent
+    /// from the list scored not perfect. Absent (no watermark) on a server that predates the
+    /// freeze, where the client keeps scoring live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scored_through: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scored_perfect_days: Vec<String>,
     pub server_time: i64,
 }

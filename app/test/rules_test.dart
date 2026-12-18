@@ -25,7 +25,16 @@ void main() {
       final comps = [
         for (final k in c['completions'] as List) RCompletion(k['item_id'], k['date'], deleted: k['deleted_at'] != null),
       ];
-      final s = computeStats(items, comps, parseDay(c['today']));
+      final s = computeStats(
+        items,
+        comps,
+        parseDay(c['today']),
+        scoredThrough: c['scored_through'] as String?,
+        scoredPerfectDays: {
+          for (final d in (c['scored_perfect_days'] as List?) ?? const [])
+            d as String,
+        },
+      );
       final e = c['expect'];
       expect(s.xp, e['xp'], reason: '${c['name']}: xp');
       expect(s.level, e['level'], reason: '${c['name']}: level');

@@ -18,7 +18,8 @@ use crate::config::Limits;
 use crate::db::Db;
 use crate::model::{valid_permission, Completion, Item, PERMISSIONS};
 use crate::store::{
-    apply_item_ledger, first_seen_date, next_seq, now_ms, LedgerItem, COMPLETION_COLS, ITEM_COLS,
+    apply_item_ledger, first_seen_date, freeze_ended_days, next_seq, now_ms, LedgerItem,
+    COMPLETION_COLS, ITEM_COLS,
 };
 use crate::xp;
 
@@ -1067,6 +1068,11 @@ pub async fn create_item(
     .await?;
     let current = LedgerItem::from_write(item, Some(created_on.clone()));
     apply_item_ledger(&mut tx, child_id, &item.id, None, &current).await?;
+    // TRACK-112: a parent write is a write like any other, so it also freezes the child's
+    // ended days under the definitions as they stood before this write.
+    if let Some(day) = xp::parse(&created_on) {
+        freeze_ended_days(&mut tx, child_id, day, &HashMap::new()).await?;
+    }
     let stored = Item {
         id: item.id.clone(),
         kind: item.kind.clone(),
@@ -1171,6 +1177,15 @@ pub async fn update_item(
     let previous = LedgerItem::from_item(&previous_item);
     let current = LedgerItem::from_item(&stored);
     apply_item_ledger(&mut tx, child_id, item_id, Some(&previous), &current).await?;
+    // TRACK-112: freeze ended days under the pre-edit definition, so this edit cannot
+    // rescore a day that already ended.
+    freeze_ended_days(
+        &mut tx,
+        child_id,
+        today,
+        &HashMap::from([(item_id.to_string(), previous_item)]),
+    )
+    .await?;
     stored.seq = seq;
     stored.effective_permission = Some(
         effective_permission(stored.permission_override.as_deref(), Some(&permission))
@@ -1233,6 +1248,18 @@ pub async fn delete_item(
         ..previous.clone()
     };
     apply_item_ledger(&mut tx, child_id, item_id, Some(&previous), &current).await?;
+    // TRACK-112: freeze ended days under the pre-delete definition, so deleting the item
+    // cannot revoke a perfect day it already earned.
+    let delete_today_s = first_seen_date(&mut tx, child_id).await?;
+    if let Some(day) = xp::parse(&delete_today_s) {
+        freeze_ended_days(
+            &mut tx,
+            child_id,
+            day,
+            &HashMap::from([(item_id.to_string(), stored)]),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(ItemWriteOutcome::Deleted)
 }

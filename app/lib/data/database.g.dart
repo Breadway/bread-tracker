@@ -3152,6 +3152,380 @@ class FamilyLinksCompanion extends UpdateCompanion<FamilyLinkRow> {
   }
 }
 
+class $ScoredPerfectDaysTable extends ScoredPerfectDays
+    with TableInfo<$ScoredPerfectDaysTable, ScoredPerfectDayRow> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ScoredPerfectDaysTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _dateMeta = const VerificationMeta('date');
+  @override
+  late final GeneratedColumn<String> date = GeneratedColumn<String>(
+    'date',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [date];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'scored_perfect_days';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ScoredPerfectDayRow> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('date')) {
+      context.handle(
+        _dateMeta,
+        date.isAcceptableOrUnknown(data['date']!, _dateMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_dateMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {date};
+  @override
+  ScoredPerfectDayRow map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ScoredPerfectDayRow(
+      date: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}date'],
+      )!,
+    );
+  }
+
+  @override
+  $ScoredPerfectDaysTable createAlias(String alias) {
+    return $ScoredPerfectDaysTable(attachedDatabase, alias);
+  }
+}
+
+class ScoredPerfectDayRow extends DataClass
+    implements Insertable<ScoredPerfectDayRow> {
+  final String date;
+  const ScoredPerfectDayRow({required this.date});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['date'] = Variable<String>(date);
+    return map;
+  }
+
+  ScoredPerfectDaysCompanion toCompanion(bool nullToAbsent) {
+    return ScoredPerfectDaysCompanion(date: Value(date));
+  }
+
+  factory ScoredPerfectDayRow.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ScoredPerfectDayRow(date: serializer.fromJson<String>(json['date']));
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{'date': serializer.toJson<String>(date)};
+  }
+
+  ScoredPerfectDayRow copyWith({String? date}) =>
+      ScoredPerfectDayRow(date: date ?? this.date);
+  ScoredPerfectDayRow copyWithCompanion(ScoredPerfectDaysCompanion data) {
+    return ScoredPerfectDayRow(
+      date: data.date.present ? data.date.value : this.date,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoredPerfectDayRow(')
+          ..write('date: $date')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => date.hashCode;
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ScoredPerfectDayRow && other.date == this.date);
+}
+
+class ScoredPerfectDaysCompanion extends UpdateCompanion<ScoredPerfectDayRow> {
+  final Value<String> date;
+  final Value<int> rowid;
+  const ScoredPerfectDaysCompanion({
+    this.date = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  ScoredPerfectDaysCompanion.insert({
+    required String date,
+    this.rowid = const Value.absent(),
+  }) : date = Value(date);
+  static Insertable<ScoredPerfectDayRow> custom({
+    Expression<String>? date,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (date != null) 'date': date,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  ScoredPerfectDaysCompanion copyWith({
+    Value<String>? date,
+    Value<int>? rowid,
+  }) {
+    return ScoredPerfectDaysCompanion(
+      date: date ?? this.date,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (date.present) {
+      map['date'] = Variable<String>(date.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoredPerfectDaysCompanion(')
+          ..write('date: $date, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $ScoredStateTable extends ScoredState
+    with TableInfo<$ScoredStateTable, ScoredStateRow> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ScoredStateTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<int> id = GeneratedColumn<int>(
+    'id',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _scoredThroughMeta = const VerificationMeta(
+    'scoredThrough',
+  );
+  @override
+  late final GeneratedColumn<String> scoredThrough = GeneratedColumn<String>(
+    'scored_through',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [id, scoredThrough];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'scored_state';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ScoredStateRow> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    }
+    if (data.containsKey('scored_through')) {
+      context.handle(
+        _scoredThroughMeta,
+        scoredThrough.isAcceptableOrUnknown(
+          data['scored_through']!,
+          _scoredThroughMeta,
+        ),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  ScoredStateRow map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ScoredStateRow(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}id'],
+      )!,
+      scoredThrough: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}scored_through'],
+      ),
+    );
+  }
+
+  @override
+  $ScoredStateTable createAlias(String alias) {
+    return $ScoredStateTable(attachedDatabase, alias);
+  }
+}
+
+class ScoredStateRow extends DataClass implements Insertable<ScoredStateRow> {
+  final int id;
+  final String? scoredThrough;
+  const ScoredStateRow({required this.id, this.scoredThrough});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<int>(id);
+    if (!nullToAbsent || scoredThrough != null) {
+      map['scored_through'] = Variable<String>(scoredThrough);
+    }
+    return map;
+  }
+
+  ScoredStateCompanion toCompanion(bool nullToAbsent) {
+    return ScoredStateCompanion(
+      id: Value(id),
+      scoredThrough: scoredThrough == null && nullToAbsent
+          ? const Value.absent()
+          : Value(scoredThrough),
+    );
+  }
+
+  factory ScoredStateRow.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ScoredStateRow(
+      id: serializer.fromJson<int>(json['id']),
+      scoredThrough: serializer.fromJson<String?>(json['scoredThrough']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<int>(id),
+      'scoredThrough': serializer.toJson<String?>(scoredThrough),
+    };
+  }
+
+  ScoredStateRow copyWith({
+    int? id,
+    Value<String?> scoredThrough = const Value.absent(),
+  }) => ScoredStateRow(
+    id: id ?? this.id,
+    scoredThrough: scoredThrough.present
+        ? scoredThrough.value
+        : this.scoredThrough,
+  );
+  ScoredStateRow copyWithCompanion(ScoredStateCompanion data) {
+    return ScoredStateRow(
+      id: data.id.present ? data.id.value : this.id,
+      scoredThrough: data.scoredThrough.present
+          ? data.scoredThrough.value
+          : this.scoredThrough,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoredStateRow(')
+          ..write('id: $id, ')
+          ..write('scoredThrough: $scoredThrough')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(id, scoredThrough);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ScoredStateRow &&
+          other.id == this.id &&
+          other.scoredThrough == this.scoredThrough);
+}
+
+class ScoredStateCompanion extends UpdateCompanion<ScoredStateRow> {
+  final Value<int> id;
+  final Value<String?> scoredThrough;
+  const ScoredStateCompanion({
+    this.id = const Value.absent(),
+    this.scoredThrough = const Value.absent(),
+  });
+  ScoredStateCompanion.insert({
+    this.id = const Value.absent(),
+    this.scoredThrough = const Value.absent(),
+  });
+  static Insertable<ScoredStateRow> custom({
+    Expression<int>? id,
+    Expression<String>? scoredThrough,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (scoredThrough != null) 'scored_through': scoredThrough,
+    });
+  }
+
+  ScoredStateCompanion copyWith({
+    Value<int>? id,
+    Value<String?>? scoredThrough,
+  }) {
+    return ScoredStateCompanion(
+      id: id ?? this.id,
+      scoredThrough: scoredThrough ?? this.scoredThrough,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<int>(id.value);
+    }
+    if (scoredThrough.present) {
+      map['scored_through'] = Variable<String>(scoredThrough.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ScoredStateCompanion(')
+          ..write('id: $id, ')
+          ..write('scoredThrough: $scoredThrough')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDb extends GeneratedDatabase {
   _$AppDb(QueryExecutor e) : super(e);
   $AppDbManager get managers => $AppDbManager(this);
@@ -3161,6 +3535,9 @@ abstract class _$AppDb extends GeneratedDatabase {
   late final $AssignedCompletionsTable assignedCompletions =
       $AssignedCompletionsTable(this);
   late final $FamilyLinksTable familyLinks = $FamilyLinksTable(this);
+  late final $ScoredPerfectDaysTable scoredPerfectDays =
+      $ScoredPerfectDaysTable(this);
+  late final $ScoredStateTable scoredState = $ScoredStateTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -3171,6 +3548,8 @@ abstract class _$AppDb extends GeneratedDatabase {
     assignedItems,
     assignedCompletions,
     familyLinks,
+    scoredPerfectDays,
+    scoredState,
   ];
 }
 
@@ -4749,6 +5128,283 @@ typedef $$FamilyLinksTableProcessedTableManager =
       FamilyLinkRow,
       PrefetchHooks Function()
     >;
+typedef $$ScoredPerfectDaysTableCreateCompanionBuilder =
+    ScoredPerfectDaysCompanion Function({
+      required String date,
+      Value<int> rowid,
+    });
+typedef $$ScoredPerfectDaysTableUpdateCompanionBuilder =
+    ScoredPerfectDaysCompanion Function({Value<String> date, Value<int> rowid});
+
+class $$ScoredPerfectDaysTableFilterComposer
+    extends Composer<_$AppDb, $ScoredPerfectDaysTable> {
+  $$ScoredPerfectDaysTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get date => $composableBuilder(
+    column: $table.date,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ScoredPerfectDaysTableOrderingComposer
+    extends Composer<_$AppDb, $ScoredPerfectDaysTable> {
+  $$ScoredPerfectDaysTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get date => $composableBuilder(
+    column: $table.date,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ScoredPerfectDaysTableAnnotationComposer
+    extends Composer<_$AppDb, $ScoredPerfectDaysTable> {
+  $$ScoredPerfectDaysTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get date =>
+      $composableBuilder(column: $table.date, builder: (column) => column);
+}
+
+class $$ScoredPerfectDaysTableTableManager
+    extends
+        RootTableManager<
+          _$AppDb,
+          $ScoredPerfectDaysTable,
+          ScoredPerfectDayRow,
+          $$ScoredPerfectDaysTableFilterComposer,
+          $$ScoredPerfectDaysTableOrderingComposer,
+          $$ScoredPerfectDaysTableAnnotationComposer,
+          $$ScoredPerfectDaysTableCreateCompanionBuilder,
+          $$ScoredPerfectDaysTableUpdateCompanionBuilder,
+          (
+            ScoredPerfectDayRow,
+            BaseReferences<
+              _$AppDb,
+              $ScoredPerfectDaysTable,
+              ScoredPerfectDayRow
+            >,
+          ),
+          ScoredPerfectDayRow,
+          PrefetchHooks Function()
+        > {
+  $$ScoredPerfectDaysTableTableManager(
+    _$AppDb db,
+    $ScoredPerfectDaysTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ScoredPerfectDaysTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$ScoredPerfectDaysTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$ScoredPerfectDaysTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback: ({
+            Value<String> date = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) => ScoredPerfectDaysCompanion(date: date, rowid: rowid),
+          createCompanionCallback: ({
+            required String date,
+            Value<int> rowid = const Value.absent(),
+          }) => ScoredPerfectDaysCompanion.insert(date: date, rowid: rowid),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$ScoredPerfectDaysTable, ScoredPerfectDayRow>(
+                    table,
+                  ),
+                  BaseReferences<
+                    _$AppDb,
+                    $ScoredPerfectDaysTable,
+                    ScoredPerfectDayRow
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ScoredPerfectDaysTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDb,
+      $ScoredPerfectDaysTable,
+      ScoredPerfectDayRow,
+      $$ScoredPerfectDaysTableFilterComposer,
+      $$ScoredPerfectDaysTableOrderingComposer,
+      $$ScoredPerfectDaysTableAnnotationComposer,
+      $$ScoredPerfectDaysTableCreateCompanionBuilder,
+      $$ScoredPerfectDaysTableUpdateCompanionBuilder,
+      (
+        ScoredPerfectDayRow,
+        BaseReferences<_$AppDb, $ScoredPerfectDaysTable, ScoredPerfectDayRow>,
+      ),
+      ScoredPerfectDayRow,
+      PrefetchHooks Function()
+    >;
+typedef $$ScoredStateTableCreateCompanionBuilder =
+    ScoredStateCompanion Function({
+      Value<int> id,
+      Value<String?> scoredThrough,
+    });
+typedef $$ScoredStateTableUpdateCompanionBuilder =
+    ScoredStateCompanion Function({
+      Value<int> id,
+      Value<String?> scoredThrough,
+    });
+
+class $$ScoredStateTableFilterComposer
+    extends Composer<_$AppDb, $ScoredStateTable> {
+  $$ScoredStateTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<int> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get scoredThrough => $composableBuilder(
+    column: $table.scoredThrough,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ScoredStateTableOrderingComposer
+    extends Composer<_$AppDb, $ScoredStateTable> {
+  $$ScoredStateTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<int> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get scoredThrough => $composableBuilder(
+    column: $table.scoredThrough,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ScoredStateTableAnnotationComposer
+    extends Composer<_$AppDb, $ScoredStateTable> {
+  $$ScoredStateTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<int> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get scoredThrough => $composableBuilder(
+    column: $table.scoredThrough,
+    builder: (column) => column,
+  );
+}
+
+class $$ScoredStateTableTableManager
+    extends
+        RootTableManager<
+          _$AppDb,
+          $ScoredStateTable,
+          ScoredStateRow,
+          $$ScoredStateTableFilterComposer,
+          $$ScoredStateTableOrderingComposer,
+          $$ScoredStateTableAnnotationComposer,
+          $$ScoredStateTableCreateCompanionBuilder,
+          $$ScoredStateTableUpdateCompanionBuilder,
+          (
+            ScoredStateRow,
+            BaseReferences<_$AppDb, $ScoredStateTable, ScoredStateRow>,
+          ),
+          ScoredStateRow,
+          PrefetchHooks Function()
+        > {
+  $$ScoredStateTableTableManager(_$AppDb db, $ScoredStateTable table)
+    : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ScoredStateTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$ScoredStateTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$ScoredStateTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<int> id = const Value.absent(),
+            Value<String?> scoredThrough = const Value.absent(),
+          }) => ScoredStateCompanion(id: id, scoredThrough: scoredThrough),
+          createCompanionCallback:
+              ({
+                Value<int> id = const Value.absent(),
+                Value<String?> scoredThrough = const Value.absent(),
+              }) => ScoredStateCompanion.insert(
+                id: id,
+                scoredThrough: scoredThrough,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$ScoredStateTable, ScoredStateRow>(table),
+                  BaseReferences<_$AppDb, $ScoredStateTable, ScoredStateRow>(
+                    db,
+                    table,
+                    e,
+                  ),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ScoredStateTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDb,
+      $ScoredStateTable,
+      ScoredStateRow,
+      $$ScoredStateTableFilterComposer,
+      $$ScoredStateTableOrderingComposer,
+      $$ScoredStateTableAnnotationComposer,
+      $$ScoredStateTableCreateCompanionBuilder,
+      $$ScoredStateTableUpdateCompanionBuilder,
+      (
+        ScoredStateRow,
+        BaseReferences<_$AppDb, $ScoredStateTable, ScoredStateRow>,
+      ),
+      ScoredStateRow,
+      PrefetchHooks Function()
+    >;
 
 class $AppDbManager {
   final _$AppDb _db;
@@ -4763,4 +5419,8 @@ class $AppDbManager {
       $$AssignedCompletionsTableTableManager(_db, _db.assignedCompletions);
   $$FamilyLinksTableTableManager get familyLinks =>
       $$FamilyLinksTableTableManager(_db, _db.familyLinks);
+  $$ScoredPerfectDaysTableTableManager get scoredPerfectDays =>
+      $$ScoredPerfectDaysTableTableManager(_db, _db.scoredPerfectDays);
+  $$ScoredStateTableTableManager get scoredState =>
+      $$ScoredStateTableTableManager(_db, _db.scoredState);
 }

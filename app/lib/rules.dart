@@ -88,11 +88,18 @@ bool scheduledOn(RItem i, DateTime date) =>
     existedOn(i, date) &&
     (i.weekdays & (1 << weekdayIndex(date))) != 0;
 
+/// Score with the persisted perfect-day record (TRACK-112). Dates at or before
+/// [scoredThrough] are settled: perfect exactly when in [scoredPerfectDays], whatever the
+/// current item definitions say, so a weekday edit, deactivation or delete after the day
+/// ended cannot revoke or create the bonus. Dates after the watermark score live, which
+/// covers today. With no watermark this is the plain live scoring.
 Stats computeStats(
   List<RItem> items,
   List<RCompletion> completions,
-  DateTime today,
-) {
+  DateTime today, {
+  String? scoredThrough,
+  Set<String> scoredPerfectDays = const {},
+}) {
   final live = {for (final i in items.where((i) => !i.deleted)) i.id: i};
   final done = <String, Set<String>>{};
   var xp = 0;
@@ -105,13 +112,29 @@ Stats computeStats(
   final dates = <String>{for (final s in done.values) ...s};
   final perfect = <String>[];
   for (final ds in dates.toList()..sort()) {
-    final date = parseDay(ds);
-    final scheduled = live.values.where((i) => scheduledOn(i, date)).toList();
-    if (scheduled.isNotEmpty &&
-        scheduled.every((i) => done[i.id]?.contains(ds) ?? false)) {
+    final settled = scoredThrough != null && ds.compareTo(scoredThrough) <= 0;
+    final scheduled = settled
+        ? const <RItem>[]
+        : live.values.where((i) => scheduledOn(i, parseDay(ds))).toList();
+    final isPerfect = settled
+        ? scoredPerfectDays.contains(ds)
+        : scheduled.isNotEmpty &&
+              scheduled.every((i) => done[i.id]?.contains(ds) ?? false);
+    if (isPerfect) {
       xp += perfectDayBonus;
       perfect.add(ds);
     }
+  }
+  // A scored perfect day can outlive the completions that earned it (its item was deleted),
+  // so add any settled scored dates the live candidate set no longer contains.
+  if (scoredThrough != null) {
+    for (final ds in scoredPerfectDays) {
+      if (ds.compareTo(scoredThrough) <= 0 && !perfect.contains(ds)) {
+        xp += perfectDayBonus;
+        perfect.add(ds);
+      }
+    }
+    perfect.sort();
   }
 
   final streaks = <String, int>{};

@@ -298,17 +298,24 @@ async fn offline_completion_for_deleted_item_and_unrelated_change_remains_compat
 }
 
 #[tokio::test]
-async fn tombstone_cleanup_is_disabled_until_acknowledgements_exist() {
+async fn tombstone_pruning_waits_for_device_acknowledgements() {
+    // TRACK-73: the protective intent of the old disabled-cleanup test, in gated form.
+    // Age alone never prunes: with no device acknowledgement a cleanup pass aged a hundred
+    // days still removes nothing.
     let h = harness().await;
     let p = store::prune(&h.state.db, store::now_ms() + 100 * 86_400_000)
         .await
         .unwrap();
     assert_eq!(p.items, 0);
     assert_eq!(p.completions, 0);
+    assert_eq!(p.deleted_rows, 0);
 }
 
 #[tokio::test]
-async fn prune_never_drops_tombstones_without_acknowledgement_protocol() {
+async fn prune_never_drops_unacked_tombstones() {
+    // TRACK-73: the protective intent of the old never-drop test, in gated form. The device
+    // syncs without ever presenting a cursor past the tombstone, so its ack_seq stays 0 and
+    // even an aged cleanup pass keeps the row for the offline client.
     let h = harness().await;
     let tok = paired(&h).await;
     let now = store::now_ms();
@@ -321,10 +328,19 @@ async fn prune_never_drops_tombstones_without_acknowledgement_protocol() {
     )
     .await;
     call(&h.app, "POST", "/sync", Some(&tok), Some(json!({"items": [{"id": C1, "kind": "chore", "name": "old", "weekdays": 127, "remind_time": null, "points": 10, "due_date": null, "sort": 0, "active": false, "updated_at": now + 1, "deleted_at": now + 1}]}))).await;
+    let ack: i64 = sqlx::query_scalar("SELECT ack_seq FROM devices")
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        ack, 0,
+        "syncs without a presented cursor acknowledge nothing"
+    );
     let pruned = store::prune(&h.state.db, now + 100 * 86_400_000)
         .await
         .unwrap();
     assert_eq!(pruned.items, 0);
+    assert_eq!(pruned.deleted_rows, 0);
     let deleted: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE id=? AND deleted_at IS NOT NULL")
             .bind(C1)
@@ -332,6 +348,490 @@ async fn prune_never_drops_tombstones_without_acknowledgement_protocol() {
             .await
             .unwrap();
     assert_eq!(deleted, 1);
+    assert_eq!(
+        count_rows(&h, "SELECT COUNT(*) FROM deleted_rows").await,
+        0,
+        "no compact record is written for a tombstone that was not pruned"
+    );
+}
+
+#[tokio::test]
+async fn ack_gated_pruning_after_retention_floor() {
+    let h = harness().await;
+    let tok = paired(&h).await;
+    let now = store::now_ms();
+    let t0 = now - 200 * 86_400_000;
+    call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [item(C1, "chore", "old", 127, None, t0)]})),
+    )
+    .await;
+    let (_, deleted_resp) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [{"id": C1, "kind": "chore", "name": "old", "weekdays": 127, "remind_time": null, "points": 10, "due_date": null, "sort": 0, "active": false, "updated_at": t0 + 1, "deleted_at": t0 + 1}]})),
+    )
+    .await;
+    let cursor = deleted_resp["cursor"].as_i64().unwrap();
+    let tomb_seq = deleted_resp["items"][0]["seq"].as_i64().unwrap();
+    // Presenting the applied cursor is the acknowledgement.
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    let ack: i64 = sqlx::query_scalar("SELECT ack_seq FROM devices")
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(ack, cursor);
+
+    let early = store::prune(&h.state.db, t0 + 89 * 86_400_000)
+        .await
+        .unwrap();
+    assert_eq!(early.items, 0, "the retention floor has not elapsed");
+    let pruned = store::prune(&h.state.db, t0 + 91 * 86_400_000)
+        .await
+        .unwrap();
+    assert_eq!(pruned.items, 1);
+    assert_eq!(
+        count_rows(
+            &h,
+            "SELECT COUNT(*) FROM items WHERE id = '11111111-1111-4111-8111-111111111111'"
+        )
+        .await,
+        0,
+        "the tombstone row itself is gone"
+    );
+    let compact: (i64, i64) = sqlx::query_as(
+        "SELECT deleted_at, seq FROM deleted_rows WHERE kind = 'item' AND row_key = ?",
+    )
+    .bind(C1)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(compact, (t0 + 1, tomb_seq));
+    let horizon: i64 =
+        sqlx::query_scalar("SELECT horizon_seq FROM sync_horizons WHERE user_id = 1")
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(horizon, tomb_seq);
+    let (s, _) = call(&h.app, "GET", "/stats", Some(&tok), None).await;
+    assert_eq!(s, StatusCode::OK, "stats still answer after pruning");
+}
+
+#[tokio::test]
+async fn second_device_without_ack_blocks_pruning() {
+    let h = harness().await;
+    let tok1 = paired(&h).await;
+    let tok2 = paired(&h).await;
+    let now = store::now_ms();
+    let t0 = now - 200 * 86_400_000;
+    call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok1),
+        Some(json!({"items": [item(C1, "chore", "old", 127, None, t0)]})),
+    )
+    .await;
+    let (_, resp) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok1),
+        Some(json!({"items": [{"id": C1, "kind": "chore", "name": "old", "weekdays": 127, "remind_time": null, "points": 10, "due_date": null, "sort": 0, "active": false, "updated_at": t0 + 1, "deleted_at": t0 + 1}]})),
+    )
+    .await;
+    let cursor = resp["cursor"].as_i64().unwrap();
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok1),
+        None,
+    )
+    .await;
+    let blocked = store::prune(&h.state.db, now).await.unwrap();
+    assert_eq!(
+        blocked.items, 0,
+        "the second device has acknowledged nothing"
+    );
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok2),
+        None,
+    )
+    .await;
+    let pruned = store::prune(&h.state.db, now).await.unwrap();
+    assert_eq!(
+        pruned.items, 1,
+        "both devices acked, so the aged tombstone prunes"
+    );
+}
+
+#[tokio::test]
+async fn bogus_future_cursor_snapshot_does_not_acknowledge() {
+    let h = harness().await;
+    let tok = paired(&h).await;
+    let now = store::now_ms();
+    call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [item(C1, "chore", "old", 127, None, now)]})),
+    )
+    .await;
+    let mut gone = item(C1, "chore", "old", 127, None, now + 1);
+    gone["deleted_at"] = json!(now + 1);
+    gone["active"] = json!(false);
+    let (_, resp) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [gone]})),
+    )
+    .await;
+    let cursor = resp["cursor"].as_i64().unwrap();
+    let (s, snap) = call(&h.app, "GET", "/sync?since=999999999", Some(&tok), None).await;
+    assert_eq!(s, StatusCode::OK, "{snap}");
+    assert_eq!(snap["full_resync"], true, "a snapshot page is flagged");
+    let ack: i64 = sqlx::query_scalar("SELECT ack_seq FROM devices")
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(ack, 0, "a snapshot request acknowledges nothing");
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    let ack: i64 = sqlx::query_scalar("SELECT ack_seq FROM devices")
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(ack, cursor, "presenting the real applied cursor acks it");
+}
+
+#[tokio::test]
+async fn deleted_set_expiry_keeps_the_horizon() {
+    let h = harness().await;
+    let tok = paired(&h).await;
+    let now = store::now_ms();
+    let t0 = now - 200 * 86_400_000;
+    call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [item(C1, "chore", "old", 127, None, t0)]})),
+    )
+    .await;
+    let mut gone = item(C1, "chore", "old", 127, None, t0 + 1);
+    gone["deleted_at"] = json!(t0 + 1);
+    gone["active"] = json!(false);
+    let (_, resp) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [gone]})),
+    )
+    .await;
+    let cursor = resp["cursor"].as_i64().unwrap();
+    let tomb_seq = resp["items"][0]["seq"].as_i64().unwrap();
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    let first = store::prune(&h.state.db, now).await.unwrap();
+    assert_eq!(first.items, 1);
+    assert_eq!(count_rows(&h, "SELECT COUNT(*) FROM deleted_rows").await, 1);
+    let second = store::prune(&h.state.db, now + 401 * 86_400_000)
+        .await
+        .unwrap();
+    assert_eq!(second.deleted_rows, 1, "the compact record aged out");
+    assert_eq!(count_rows(&h, "SELECT COUNT(*) FROM deleted_rows").await, 0);
+    let horizon: i64 =
+        sqlx::query_scalar("SELECT horizon_seq FROM sync_horizons WHERE user_id = 1")
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(horizon, tomb_seq, "the horizon never moves backwards");
+}
+
+#[tokio::test]
+async fn stale_cursor_after_horizon_gets_full_resync_without_resurrection() {
+    // TRACK-73 on a real file-backed database: an old-wire client reconnects after its
+    // tombstone was pruned. It must learn the deletion in the same response, its stale live
+    // copy must not resurrect, and its unrelated edit must survive.
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::connect(&format!(
+        "sqlite://{}",
+        dir.path().join("track73.db").display()
+    ))
+    .await
+    .unwrap();
+    let mock = Arc::new(MockSender::default());
+    let state = AppState::new(
+        pool,
+        uuid::Uuid::new_v4().to_string(),
+        Config::from_env(),
+        mock.clone(),
+    );
+    let h = Harness {
+        app: api::router(state.clone()),
+        state,
+        mock,
+    };
+    let tok = paired(&h).await;
+    let now = store::now_ms();
+    let t0 = now - 200 * 86_400_000;
+    let (_, created) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [item(C1, "chore", "old", 127, None, t0)]})),
+    )
+    .await;
+    let stale_cursor = created["cursor"].as_i64().unwrap();
+    let mut gone = item(C1, "chore", "old", 127, None, t0 + 10);
+    gone["deleted_at"] = json!(t0 + 10);
+    gone["active"] = json!(false);
+    let (_, deleted_resp) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [gone]})),
+    )
+    .await;
+    let cursor = deleted_resp["cursor"].as_i64().unwrap();
+    let tomb_seq = deleted_resp["items"][0]["seq"].as_i64().unwrap();
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    let pruned = store::prune(&h.state.db, now).await.unwrap();
+    assert_eq!(pruned.items, 1);
+    assert_eq!(
+        count_rows(
+            &h,
+            "SELECT COUNT(*) FROM items WHERE id = '11111111-1111-4111-8111-111111111111'"
+        )
+        .await,
+        0
+    );
+
+    // Old wire shape, stale cursor, stale live copy of the deleted item plus an unrelated
+    // live item in the same batch.
+    let (s, v) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({
+            "since": stale_cursor,
+            "items": [
+                item(C1, "chore", "old", 127, None, t0),
+                item(H1, "habit", "Unrelated", 127, None, t0 + 20)
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["full_resync"], true,
+        "stale cursor below the horizon resyncs"
+    );
+    assert!(v["horizon"].as_i64().unwrap() >= tomb_seq);
+    let items = v["items"].as_array().unwrap();
+    let deleted_row = items.iter().find(|i| i["id"] == C1).unwrap();
+    assert_eq!(
+        deleted_row["deleted_at"].as_i64(),
+        Some(t0 + 10),
+        "the deletion is reinserted and returned in the same response"
+    );
+    assert_eq!(
+        count_rows(
+            &h,
+            "SELECT COUNT(*) FROM items WHERE id = '11111111-1111-4111-8111-111111111111' AND deleted_at IS NOT NULL"
+        )
+        .await,
+        1,
+        "the stale live copy did not resurrect the item"
+    );
+    assert_eq!(
+        count_rows(
+            &h,
+            "SELECT COUNT(*) FROM items WHERE id = '22222222-2222-4222-8222-222222222222' AND deleted_at IS NULL"
+        )
+        .await,
+        1,
+        "the unrelated edit in the same batch was kept"
+    );
+    assert_eq!(
+        count_rows(&h, "SELECT COUNT(*) FROM deleted_rows").await,
+        0,
+        "reinsertion consumes the compact record"
+    );
+}
+
+#[tokio::test]
+async fn pruned_completion_guard_and_known_deleted_item_completion() {
+    let h = harness().await;
+    let tok = paired(&h).await;
+    let now = store::now_ms();
+    let t0 = now - 200 * 86_400_000;
+    call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [item(H1, "habit", "Meditate", 127, None, t0)]})),
+    )
+    .await;
+    call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"completions": [comp(H1, "2026-01-05", t0 + 1, None)]})),
+    )
+    .await;
+    let (_, unticked) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"completions": [comp(H1, "2026-01-05", t0 + 5, Some(t0 + 5))]})),
+    )
+    .await;
+    let cursor = unticked["cursor"].as_i64().unwrap();
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    let pruned = store::prune(&h.state.db, now).await.unwrap();
+    assert_eq!(pruned.completions, 1);
+    assert_eq!(pruned.items, 0, "the live item is not a tombstone");
+    assert_eq!(
+        count_rows(&h, "SELECT COUNT(*) FROM completions").await,
+        0,
+        "the pruned completion row is gone"
+    );
+
+    // A stale live re-tick older than the deletion reinserts the tombstone instead.
+    let (s, v) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"completions": [comp(H1, "2026-01-05", t0 + 1, None)]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let comps = v["completions"].as_array().unwrap();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0]["deleted_at"].as_i64(), Some(t0 + 5));
+    assert_eq!(
+        count_rows(
+            &h,
+            "SELECT COUNT(*) FROM completions WHERE deleted_at IS NOT NULL"
+        )
+        .await,
+        1
+    );
+
+    // A re-tick newer than the deletion is a genuine last-write-wins resurrection.
+    call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"completions": [comp(H1, "2026-01-05", t0 + 5000, None)]})),
+    )
+    .await;
+    assert_eq!(
+        count_rows(
+            &h,
+            "SELECT COUNT(*) FROM completions WHERE deleted_at IS NULL"
+        )
+        .await,
+        1
+    );
+
+    // Delete and prune the item itself, then a completion for it still syncs as
+    // known-deleted instead of rejecting the batch (TRACK-67 compatibility, post-prune).
+    let mut gone = item(H1, "habit", "Meditate", 127, None, t0 + 6000);
+    gone["deleted_at"] = json!(t0 + 6000);
+    gone["active"] = json!(false);
+    let (_, resp) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"items": [gone]})),
+    )
+    .await;
+    let cursor = resp["cursor"].as_i64().unwrap();
+    call(
+        &h.app,
+        "GET",
+        &format!("/sync?since={cursor}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    let pruned = store::prune(&h.state.db, now).await.unwrap();
+    assert_eq!(pruned.items, 1);
+    let (s, v) = call(
+        &h.app,
+        "POST",
+        "/sync",
+        Some(&tok),
+        Some(json!({"completions": [comp(H1, "2026-01-06", t0 + 7000, None)]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        count_rows(
+            &h,
+            "SELECT COUNT(*) FROM completions WHERE date = '2026-01-06' AND deleted_at IS NULL"
+        )
+        .await,
+        1,
+        "the completion for the known-deleted item was stored"
+    );
 }
 
 #[tokio::test]

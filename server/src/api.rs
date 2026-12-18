@@ -19,7 +19,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::model::{Completion, Item, SyncRequest, SyncResponse};
 use crate::public_auth::{self, ClientIp};
 use crate::push::{Message, SendOutcome};
-use crate::store::{PushError, UserDb, UserSettings};
+use crate::store::{self, PushError, UserDb, UserSettings};
 use crate::{family, xp, AppState};
 use crate::{invites, users};
 
@@ -838,9 +838,16 @@ struct PullQuery {
 async fn pull(
     State(st): State<AppState>,
     Extension(UserId(uid)): Extension<UserId>,
+    Extension(DeviceId(device_id)): Extension<DeviceId>,
     Query(q): Query<PullQuery>,
 ) -> ApiResult<Json<SyncResponse>> {
     let mut response = UserDb::new(&st.db, uid).pull(q.since).await?;
+    // TRACK-73: the presented cursor is the device's acknowledgement for everything it
+    // applied before this request. A cursor above the server counter is a restore snapshot
+    // request, not an acknowledgement, so it records nothing.
+    if q.since <= response.cursor {
+        store::record_device_ack(&st.db, &device_id, q.since).await?;
+    }
     response.epoch = Some(st.generation.read().unwrap().clone());
     Ok(Json(response))
 }
@@ -849,6 +856,7 @@ async fn pull(
 async fn sync(
     State(st): State<AppState>,
     Extension(UserId(uid)): Extension<UserId>,
+    Extension(DeviceId(device_id)): Extension<DeviceId>,
     Json(req): Json<SyncRequest>,
 ) -> ApiResult<Json<SyncResponse>> {
     if req.items.len() + req.completions.len() > MAX_BATCH {
@@ -906,6 +914,12 @@ async fn sync(
         Err(PushError::LimitReached(message)) => return Err(ApiError::LimitReached(message)),
     };
     let mut response = user.pull(req.since).await?;
+    // TRACK-73: acknowledge the cursor this request presented (applied by the client before
+    // it asked), never the cursor this response hands back. The generation-mismatch snapshot
+    // above returns earlier and records nothing.
+    if req.since <= response.cursor {
+        store::record_device_ack(&st.db, &device_id, req.since).await?;
+    }
     response.epoch = Some(generation);
     response.refused = refused;
     Ok(Json(response))

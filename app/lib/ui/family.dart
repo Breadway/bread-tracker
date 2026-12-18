@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/api.dart' show PairCode;
 import '../data/database.dart';
 import '../rules.dart';
 import '../state.dart';
@@ -23,6 +24,13 @@ String permissionBlurb(String level) => switch (level) {
   'complete_and_reschedule' => 'Your child can tick items and change due dates, days, reminder times and pause them.',
   'full' => 'Your child can tick and edit anything, including deleting items.',
   _ => 'Your child can only tick items done (and untick them).',
+};
+
+/// The same levels in the child's own voice, for their Family section.
+String childPermissionBlurb(String level) => switch (level) {
+  'complete_and_reschedule' => 'You can tick these items and change their days, due dates, reminder times and active state.',
+  'full' => 'You can tick and edit these items, including deleting them.',
+  _ => 'You can tick these items done (and untick them), but not change them.',
 };
 
 /// Settings: link a child by family code, and manage each outgoing link (TRACK-59).
@@ -73,12 +81,23 @@ class _FamilySettingsSectionState extends ConsumerState<FamilySettingsSection> {
           for (final l in links)
             if (l.direction == 'parent' && l.status != 'revoked') l,
         ];
-        return _buildSection(p, outgoing, message);
+        final incoming = [
+          for (final l in links)
+            if (l.direction == 'child' && l.status != 'revoked') l,
+        ];
+        return _buildSection(p, outgoing, incoming, message);
       },
     );
   }
 
-  Widget _buildSection(Pal p, List<FamilyLinkRow> outgoing, String? message) {
+  Widget _buildSection(
+    Pal p,
+    List<FamilyLinkRow> outgoing,
+    List<FamilyLinkRow> incoming,
+    String? message,
+  ) {
+    final noLinksAtAll = outgoing.isEmpty && incoming.isEmpty;
+    final hasActiveIncoming = incoming.any((l) => l.status == 'active');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -88,7 +107,31 @@ class _FamilySettingsSectionState extends ConsumerState<FamilySettingsSection> {
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(message, style: TextStyle(color: p.pink, fontSize: 12)),
           ),
-        if (outgoing.isEmpty)
+        if (noLinksAtAll)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              'Family links let a parent assign items to your list, or you assign '
+              'items to a child. Nothing is shared until a link is accepted. '
+              'With no parent linked, everything here works exactly as before.',
+              style: TextStyle(color: p.dim),
+            ),
+          ),
+        if (hasActiveIncoming)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              'Linked parents can see the items they assign to you and whether '
+              'you finished them. They cannot see your own items, your settings, '
+              'or your devices.',
+              style: TextStyle(color: p.dim),
+            ),
+          ),
+        for (final link in incoming) ...[
+          _IncomingLinkPanel(link: link, onChanged: _reload),
+          const SizedBox(height: 8),
+        ],
+        if (outgoing.isEmpty && incoming.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
@@ -112,6 +155,17 @@ class _FamilySettingsSectionState extends ConsumerState<FamilySettingsSection> {
             );
             if (linked == true) _reload();
           },
+        ),
+        const SizedBox(height: 8),
+        PanelButton(
+          icon: Icons.qr_code_2,
+          title: 'Create a family code',
+          subtitle:
+              'For a parent to link to you. Expires in 15 minutes.',
+          onTap: () => showDialog<void>(
+            context: context,
+            builder: (_) => const _FamilyCodeDialog(),
+          ),
         ),
       ],
     );
@@ -197,6 +251,207 @@ class _LinkChildDialogState extends ConsumerState<_LinkChildDialog> {
           onPressed: _busy ? null : _submit,
           child: Text(_busy ? 'Linking...' : 'Link child'),
         ),
+      ],
+    );
+  }
+}
+
+/// One incoming link (TRACK-60): a parent who wants to link to this child, or one who
+/// already has. Pending links can be accepted or declined; active ones show the level in
+/// plain language and can be removed at any time.
+class _IncomingLinkPanel extends ConsumerWidget {
+  const _IncomingLinkPanel({required this.link, required this.onChanged});
+  final FamilyLinkRow link;
+  final VoidCallback onChanged;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = palOf(context);
+    final ctl = ref.read(controllerProvider);
+    final active = link.status == 'active';
+    void toast(String m) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+      }
+    }
+
+    Future<void> remove() async {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: Text('Remove ${link.otherName}?'),
+          content: const Text(
+            'They stop seeing progress on items they assigned straight away. '
+            'Those items stay on your list as your own.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Remove'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+      final error = await ctl.unlinkFamilyLink(link.id, link.otherId);
+      if (error != null) {
+        toast(error);
+      } else {
+        onChanged();
+      }
+    }
+
+    return Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  link.otherName,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              Text(
+                active
+                    ? 'Linked'
+                    : link.pendingExpired
+                    ? 'Request expired'
+                    : 'Wants to link to you',
+                style: TextStyle(color: p.dim, fontSize: 12),
+              ),
+            ],
+          ),
+          if (active) ...[
+            const SizedBox(height: 4),
+            Text(
+              permissionLabel(link.permission),
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            Text(
+              childPermissionBlurb(link.permission),
+              style: TextStyle(color: p.dim, fontSize: 12),
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: remove,
+                child: Text('Remove', style: TextStyle(color: p.pink)),
+              ),
+            ),
+          ] else if (link.pendingExpired)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: remove,
+                child: Text('Dismiss', style: TextStyle(color: p.pink)),
+              ),
+            )
+          else
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(onPressed: remove, child: const Text('Decline')),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () async {
+                    final error = await ctl.acceptFamilyLink(link.id);
+                    if (error != null) {
+                      toast(error);
+                    } else {
+                      onChanged();
+                    }
+                  },
+                  child: const Text('Accept'),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Shows a fresh single-use family code for a parent to link to this account (TRACK-60).
+class _FamilyCodeDialog extends ConsumerStatefulWidget {
+  const _FamilyCodeDialog();
+
+  @override
+  ConsumerState<_FamilyCodeDialog> createState() => _FamilyCodeDialogState();
+}
+
+class _FamilyCodeDialogState extends ConsumerState<_FamilyCodeDialog> {
+  PairCode? _code;
+  DateTime? _expiresAt;
+  bool _busy = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(_load);
+  }
+
+  Future<void> _load() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _failed = false;
+    });
+    final code = await ref.read(controllerProvider).createFamilyCode();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _code = code;
+      _failed = code == null;
+      if (code != null) {
+        _expiresAt = DateTime.now().add(Duration(seconds: code.expiresInSecs));
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Your family code'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (_busy)
+            const CircularProgressIndicator()
+          else if (_failed || _code == null)
+            const Text(
+              'Could not create a code. Check your connection and try again.',
+            )
+          else ...[
+            SelectableText(
+              _code!.code,
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            Text('Expires at ${_expiresAt!.toLocal()}. Single use.'),
+            const Text(
+              'Give this code to your parent. Nothing is shared until you accept their link.',
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close'),
+        ),
+        if (_code != null)
+          FilledButton(
+            onPressed: _busy ? null : _load,
+            child: const Text('New code'),
+          ),
       ],
     );
   }

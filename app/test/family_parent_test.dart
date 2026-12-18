@@ -352,9 +352,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(
-      find.text(
-        'No children linked yet. Ask your child to create a family code in their app, then enter it here.',
-      ),
+      find.textContaining('Nothing is shared until a link is accepted'),
       findsOneWidget,
     );
 

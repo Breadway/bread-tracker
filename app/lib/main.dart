@@ -1,3 +1,4 @@
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,6 +7,7 @@ import 'app.dart';
 import 'data/store.dart';
 import 'fx/sfx.dart';
 import 'push.dart';
+import 'reminders.dart';
 import 'state.dart';
 
 Future<void> main() async {
@@ -16,6 +18,9 @@ Future<void> main() async {
     ..sound = store.sound
     ..haptics = store.haptics;
   await sfx.init();
+  // Data-only reminders (server BREADTRACKER_PUSH_MODE=data) are turned into notifications
+  // with a Mark done action by this top-level handler, in a background isolate.
+  FirebaseMessaging.onBackgroundMessage(reminderBackgroundMessage);
   late final ProviderContainer container;
   final push = FcmPushService(
     store,

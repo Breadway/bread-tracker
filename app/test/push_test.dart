@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tracker/data/api.dart';
 import 'package:tracker/data/store.dart';
 import 'package:tracker/push.dart';
+import 'package:tracker/reminders.dart';
 
 class MemoryStore extends Store {
   MemoryStore(super.prefs);
@@ -57,7 +58,20 @@ class FakeDevice implements PushDevice {
   @override
   Stream<String> get tokens => events.stream;
   @override
+  Stream<ReminderPayload> get taps => const Stream.empty();
+  @override
   void dispose() => unawaited(events.close());
+}
+
+class ColdStartDevice extends FakeDevice {
+  final controller = StreamController<ReminderPayload>.broadcast();
+  ReminderPayload? pending;
+  @override
+  Stream<ReminderPayload> get taps => controller.stream;
+  void deliver(ReminderPayload payload) {
+    pending = payload;
+    if (controller.hasListener) controller.add(payload);
+  }
 }
 
 class RegistrationApi extends Api {
@@ -212,4 +226,51 @@ void main() {
     expect(device.prompts, 1);
     expect(push.status.value, PushStatus.ready);
   });
+
+  test(
+    'production launch tap replays behind delayed Gate and remount',
+    () async {
+      final pending = const ReminderPayload(
+        itemId: 'item',
+        date: '2026-10-21',
+        kind: 'chore',
+      );
+      final gate = Completer<void>();
+      final device = FirebasePushDevice();
+      final startup = device.captureInitialTapForTest(() async {
+        await gate.future;
+        return pending;
+      });
+      await Future<void>.delayed(Duration.zero);
+      final firstSeen = <ReminderPayload>[];
+      final first = device.taps.listen(firstSeen.add);
+      gate.complete();
+      await startup;
+      device.replayPendingTap();
+      await Future<void>.delayed(Duration.zero);
+      expect(firstSeen, [pending]);
+      await first.cancel();
+      device.releaseTapDelivery();
+      final secondSeen = <ReminderPayload>[];
+      final second = device.taps.listen((p) {
+        secondSeen.add(p);
+        device.acknowledgeTap(p);
+      });
+      device.replayPendingTap();
+      await Future<void>.delayed(Duration.zero);
+      expect(secondSeen, [pending]);
+      await second.cancel();
+      device.dispose();
+    },
+  );
+
+  test(
+    'AuthLost during push registration clears the dead pairing credential',
+    () async {
+      api.revoked = true;
+      await push.init();
+      expect(push.status.value, PushStatus.unpaired);
+      expect(await store.token, isNull);
+    },
+  );
 }

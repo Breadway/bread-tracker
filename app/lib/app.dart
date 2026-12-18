@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'fx/fx.dart';
+import 'push.dart';
+import 'reminders.dart';
 import 'state.dart';
 import 'theme.dart';
 import 'ui/family.dart';
@@ -86,8 +88,10 @@ class Shell extends ConsumerStatefulWidget {
 
 class _ShellState extends ConsumerState<Shell> with WidgetsBindingObserver {
   int _tab = 0;
+  PushService? _pushService;
   Timer? _poll;
   StreamSubscription<List<ConnectivityResult>>? _conn;
+  StreamSubscription<ReminderPayload>? _taps;
 
   @override
   void initState() {
@@ -95,7 +99,15 @@ class _ShellState extends ConsumerState<Shell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     final ctl = ref.read(controllerProvider);
     ctl.syncNow();
-    ref.read(pushProvider).register();
+    final push = ref.read(pushProvider);
+    _pushService = push;
+    push.register();
+    _taps = push.taps.listen((p) {
+      ref.read(openTodayProvider.notifier).request(p.date);
+      final push = ref.read(pushProvider);
+      if (push is FcmPushService) push.acknowledgeTap(p);
+    });
+    if (push is FcmPushService) push.replayPendingTap();
     _poll = Timer.periodic(const Duration(seconds: 60), (_) => ctl.syncNow());
     _conn = Connectivity().onConnectivityChanged.listen((r) {
       if (r.any((c) => c != ConnectivityResult.none)) {
@@ -109,6 +121,8 @@ class _ShellState extends ConsumerState<Shell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       ref.read(todayProvider.notifier).refresh();
+      // A notification action may have written rows from another isolate while we slept.
+      ref.read(dbProvider).refreshStreams();
       ref.read(controllerProvider).syncNow();
       ref.read(pushProvider).register();
     }
@@ -116,14 +130,30 @@ class _ShellState extends ConsumerState<Shell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    final push = _pushService;
+    // Unacknowledged tap remains pending and can be replayed by a later Shell.
+    if (push is FcmPushService) push.releaseTapDelivery();
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
+    _taps?.cancel();
     _conn?.cancel().catchError((_) {});
     super.dispose();
   }
 
+  void _openToday(OpenTodayRequest? r) {
+    if (r == null) return;
+    final d = r.date == null ? null : DateTime.tryParse(r.date!);
+    if (d != null) {
+      ref
+          .read(selectedDayProvider.notifier)
+          .select(DateTime.utc(d.year, d.month, d.day));
+    }
+    setState(() => _tab = 0);
+  }
+
   @override
   Widget build(BuildContext context) {
+    ref.listen(openTodayProvider, (_, r) => _openToday(r));
     // The Children tab exists only while at least one child is linked, so single users
     // see exactly the original four tabs.
     final hasChildren = ref.watch(linkedChildrenProvider).isNotEmpty;

@@ -27,6 +27,8 @@ Without it the server runs with push disabled (logged at startup). The one-shot 
 container copies the key into the private `bread-tracker-secrets` volume before the server starts,
 so the operator-owned source file is never mounted into the runtime container.
 
+Optional: `BREADTRACKER_PUSH_MODE=data` makes reminders data-only so the app can add a Mark done button to every one (default `notification`). Read app/NOTIFICATIONS.md and test on a phone before turning it on. The compose file passes it through from `.env`.
+
 ## Upgrading an existing single-user deployment to the multi-user schema
 
 This stack adds migrations `0002_users.sql`, `0004_pair_rate_limits.sql`,

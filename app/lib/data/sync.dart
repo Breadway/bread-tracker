@@ -197,6 +197,46 @@ class SyncEngine {
       }
     }
 
+    if (preflight['full_resync'] == true) {
+      // TRACK-73: the server pruned tombstones below our cursor, so this page is the whole
+      // retained snapshot. Apply it, drop clean local rows it no longer contains (pruned
+      // deletions), keep dirty rows for the guarded push below, and adopt its cursor so the
+      // next exchange is incremental again.
+      if (!await _applySnapshot(
+        preflight,
+        storeGeneration,
+        generation,
+        server,
+      )) {
+        return SyncStatus.unpaired;
+      }
+      final keepItems = {
+        for (final row
+            in (preflight['items'] as List).cast<Map<String, dynamic>>())
+          row['id'] as String,
+      };
+      final keepCompletions = {
+        for (final row
+            in (preflight['completions'] as List).cast<Map<String, dynamic>>())
+          '${row['item_id']}\u001f${row['date']}',
+      };
+      await db.transaction(() async {
+        if (!_isCurrent(generation, storeGeneration, server)) return;
+        await db.deleteCleanItemsNotIn(keepItems);
+        await db.deleteCleanCompletionsNotIn(keepCompletions);
+      });
+      if (!_isCurrent(generation, storeGeneration, server)) {
+        return SyncStatus.unpaired;
+      }
+      if (!await store.setCursorIfGeneration(
+        serverCursor,
+        storeGeneration,
+        expectedServer: server,
+      )) {
+        return SyncStatus.unpaired;
+      }
+    }
+
     return _pushDirtyBatches(
       epoch: serverEpoch,
       startCursor: store.cursor,
@@ -278,6 +318,7 @@ class SyncEngine {
           in (snapshot['completions'] as List).cast<Map<String, dynamic>>()) {
         await db.upsertCompletionIfNewer(_compCompanion(row));
       }
+      await _mergeScored(snapshot);
     });
     return _isCurrent(generation, storeGeneration, server);
   }
@@ -432,6 +473,7 @@ class SyncEngine {
               .join(', ');
           refusalMessage = 'Some changes were refused: $parts';
         }
+        await _mergeScored(res);
       });
       cursor = res['cursor'] as int;
       if (!await store.setCursorIfGeneration(
@@ -534,6 +576,18 @@ class SyncEngine {
     }
   }
 
+  /// Apply the server's scored perfect-day record (TRACK-112) inside the caller's
+  /// transaction. An older server omits both fields; then local scoring is untouched and the
+  /// device keeps its own freeze.
+  Future<void> _mergeScored(Map<String, dynamic> res) async {
+    final through = res['scored_through'] as String?;
+    if (through == null) return;
+    final perfect =
+        (res['scored_perfect_days'] as List?)?.cast<String>() ??
+        const <String>[];
+    await db.applyScoredPerfectDays(perfect, through);
+  }
+
   Map<String, dynamic> _itemJson(ItemRow i) => {
     'id': i.id,
     'kind': i.kind,
@@ -575,6 +629,15 @@ class SyncEngine {
     createdOn: j['created_on'] == null
         ? const Value.absent()
         : Value(j['created_on'] as String),
+    // TRACK-60 provenance: a server that sends created_by also settles effective_permission
+    // (absent there means no active parent link, so any stored restriction clears, which is
+    // how a revoked link frees the item). An old server sends neither and both are preserved.
+    createdBy: j.containsKey('created_by')
+        ? Value((j['created_by'] as num?)?.toInt())
+        : const Value.absent(),
+    effectivePermission: j.containsKey('created_by')
+        ? Value(j['effective_permission'] as String?)
+        : const Value.absent(),
     seq: Value(j['seq'] ?? 0),
     dirty: const Value(false),
   );

@@ -19,7 +19,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::model::{Completion, Item, SyncRequest, SyncResponse};
 use crate::public_auth::{self, ClientIp};
 use crate::push::{Message, SendOutcome};
-use crate::store::{PushError, UserDb, UserSettings};
+use crate::store::{self, PushError, UserDb, UserSettings};
 use crate::{family, xp, AppState};
 use crate::{invites, users};
 
@@ -315,6 +315,7 @@ struct FamilyLinkResp {
     status: String,
     permission: String,
     notify_on_complete: bool,
+    other_id: i64,
     other_name: String,
     created_at: i64,
     accepted_at: Option<i64>,
@@ -332,6 +333,7 @@ impl From<family::LinkInfo> for FamilyLinkResp {
             status: link.status,
             permission: link.permission,
             notify_on_complete: link.notify_on_complete,
+            other_id: link.other_id,
             other_name: link.other_name,
             created_at: link.created_at,
             accepted_at: link.accepted_at,
@@ -549,6 +551,9 @@ struct FamilyItemCreateReq {
     sort: i64,
     #[serde(default = "default_active")]
     active: bool,
+    /// Optional per-item permission override, validated on the write path.
+    #[serde(default)]
+    permission_override: Option<String>,
 }
 
 impl FamilyItemCreateReq {
@@ -568,7 +573,7 @@ impl FamilyItemCreateReq {
             deleted_at: None,
             created_on: None,
             created_by: None,
-            permission_override: None,
+            permission_override: self.permission_override,
             effective_permission: None,
             seq: 0,
         }
@@ -601,6 +606,9 @@ struct FamilyItemUpdateReq {
     sort: Option<i64>,
     #[serde(default)]
     active: Option<bool>,
+    /// Absent keeps the stored override; an explicit null clears it to the link default.
+    #[serde(default, deserialize_with = "some_option")]
+    permission_override: Option<Option<String>>,
 }
 
 impl From<FamilyItemUpdateReq> for family::ItemPatch {
@@ -614,6 +622,7 @@ impl From<FamilyItemUpdateReq> for family::ItemPatch {
             due_date: req.due_date,
             sort: req.sort,
             active: req.active,
+            permission_override: req.permission_override,
         }
     }
 }
@@ -829,9 +838,16 @@ struct PullQuery {
 async fn pull(
     State(st): State<AppState>,
     Extension(UserId(uid)): Extension<UserId>,
+    Extension(DeviceId(device_id)): Extension<DeviceId>,
     Query(q): Query<PullQuery>,
 ) -> ApiResult<Json<SyncResponse>> {
     let mut response = UserDb::new(&st.db, uid).pull(q.since).await?;
+    // TRACK-73: the presented cursor is the device's acknowledgement for everything it
+    // applied before this request. A cursor above the server counter is a restore snapshot
+    // request, not an acknowledgement, so it records nothing.
+    if q.since <= response.cursor {
+        store::record_device_ack(&st.db, &device_id, q.since).await?;
+    }
     response.epoch = Some(st.generation.read().unwrap().clone());
     Ok(Json(response))
 }
@@ -840,6 +856,7 @@ async fn pull(
 async fn sync(
     State(st): State<AppState>,
     Extension(UserId(uid)): Extension<UserId>,
+    Extension(DeviceId(device_id)): Extension<DeviceId>,
     Json(req): Json<SyncRequest>,
 ) -> ApiResult<Json<SyncResponse>> {
     if req.items.len() + req.completions.len() > MAX_BATCH {
@@ -897,6 +914,12 @@ async fn sync(
         Err(PushError::LimitReached(message)) => return Err(ApiError::LimitReached(message)),
     };
     let mut response = user.pull(req.since).await?;
+    // TRACK-73: acknowledge the cursor this request presented (applied by the client before
+    // it asked), never the cursor this response hands back. The generation-mismatch snapshot
+    // above returns earlier and records nothing.
+    if req.since <= response.cursor {
+        store::record_device_ack(&st.db, &device_id, req.since).await?;
+    }
     response.epoch = Some(generation);
     response.refused = refused;
     Ok(Json(response))

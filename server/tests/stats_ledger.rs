@@ -83,10 +83,17 @@ fn untick(item_id: &str, date: &str, updated_at: i64) -> Completion {
 }
 
 async fn reference(user: &UserDb, today: NaiveDate) -> xp::Stats {
-    xp::compute(
+    // TRACK-112: the ledger settles ended days from the scored record, so the reference is
+    // the shared rules given the same scored watermark and perfect set the server persisted.
+    let (through, perfect) = user.scored_record().await.unwrap();
+    xp::compute_with_scored(
         &user.all_items().await.unwrap(),
         &user.all_completions().await.unwrap(),
         today,
+        through
+            .as_deref()
+            .map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap()),
+        &perfect.into_iter().collect(),
     )
 }
 
@@ -248,8 +255,12 @@ async fn creation_dates_bound_the_schedule_ledger_per_date() {
     // Monday to Sunday, created before the history it scores.
     let a = created(&item("a", "chore", 127, 10), "2026-10-01");
 
+    // b is created ON 2026-11-02 and lands with a's history, so the first scoring applies
+    // the bound: b is not scheduled on its creation day (that day stays perfect), and it is
+    // scheduled but not done from 2026-11-03 (those days are not perfect).
+    let b = created(&item("b", "chore", 127, 20), "2026-11-02");
     user.apply_push(
-        std::slice::from_ref(&a),
+        &[a.clone(), b.clone()],
         &[
             comp("a", "2026-11-02", 10),
             comp("a", "2026-11-03", 10),
@@ -260,26 +271,10 @@ async fn creation_dates_bound_the_schedule_ledger_per_date() {
     .unwrap();
     assert_eq!(
         user.stats(today).await.unwrap().perfect_days,
-        vec![
-            "2026-11-02".to_string(),
-            "2026-11-03".to_string(),
-            "2026-11-04".to_string()
-        ]
-    );
-
-    // Created ON 2026-11-02: it is not scheduled that day, so the earned day stays perfect.
-    // From 2026-11-03 it is scheduled and not done, so those days stop being perfect.
-    let b = created(&item("b", "chore", 127, 20), "2026-11-02");
-    user.apply_push(std::slice::from_ref(&b), &[])
-        .await
-        .unwrap();
-    let stats = user.stats(today).await.unwrap();
-    assert_eq!(
-        stats.perfect_days,
         vec!["2026-11-02".to_string()],
-        "adding an item created on 2026-11-02 must not remove that day's bonus"
+        "the creation-date bound keeps the creation day perfect and blocks the next days"
     );
-    assert_parity(&user, today, "item created on the perfect day").await;
+    assert_parity(&user, today, "item created on the first perfect day").await;
 
     // Completing it on its creation day earns item XP but does not make that day scheduled.
     user.apply_push(&[], &[comp("b", "2026-11-02", 20)])
@@ -293,13 +288,11 @@ async fn creation_dates_bound_the_schedule_ledger_per_date() {
     .await
     .unwrap();
     assert_parity(&user, today, "created item completed from the next day").await;
+    // TRACK-112: 2026-11-03 and 2026-11-04 were scored not-perfect when the history landed.
+    // b's late ticks earn its XP (parity above) but do not rescore frozen days.
     assert_eq!(
         user.stats(today).await.unwrap().perfect_days,
-        vec![
-            "2026-11-02".to_string(),
-            "2026-11-03".to_string(),
-            "2026-11-04".to_string()
-        ]
+        vec!["2026-11-02".to_string()]
     );
 
     // An item synced without a creation date gets the first-seen date, so it does not reach
@@ -311,11 +304,7 @@ async fn creation_dates_bound_the_schedule_ledger_per_date() {
         .unwrap();
     assert_eq!(
         user.stats(today).await.unwrap().perfect_days,
-        vec![
-            "2026-11-02".to_string(),
-            "2026-11-03".to_string(),
-            "2026-11-04".to_string()
-        ],
+        vec!["2026-11-02".to_string()],
         "an item created after the history must not change its schedule"
     );
     assert_parity(&user, today, "item created after the history").await;

@@ -70,6 +70,31 @@ There are two ways to put the app on an account:
 [docs/ONBOARDING.md](docs/ONBOARDING.md) covers installing the APK, joining, adding a second
 device, signing out and deleting your account.
 
+## Family links (optional)
+
+A parent can assign chores, habits and to-dos to a child's list, but only through a link the
+child accepts. A child with no parent linked uses the app exactly as before.
+
+- **The child creates a code.** In the child's app: **Settings, Family, Create a family code**.
+  The code works once and expires after 15 minutes.
+- **The parent links.** In the parent's app: **Settings, Family, Link a child**, and enter the
+  code. That only sends a request. The child then accepts it in their Family section.
+- **The parent assigns.** A Children tab appears while a child is linked. From there the parent
+  adds chores, habits and to-dos for that child and picks what the child may do with each item:
+  tick only, tick and reschedule, or full control. The parent can also switch completion alerts
+  on or off per child. Writes made offline queue on the phone and send when it is back online.
+- **The child sees** each assigned item badged with the parent's name, and the editor locks the
+  fields their level does not allow. Completions always work.
+- **Unlinking works from either side**, in Settings, Family, at any time. The link ends at once:
+  the parent stops seeing progress, and items the parent assigned stay on the child's list as
+  the child's own.
+
+Privacy in one paragraph: a linked parent sees only the items they assigned, whether they were
+done, and the XP those items earned. They never see the child's own items, settings, devices or
+full statistics. The person who runs the server can read everything stored on it either way,
+family links included: data is plain SQLite with no per-user encryption, and only tokens and codes
+are hashed. See the Family section of [DESIGN.md](DESIGN.md) for the full model.
+
 ## Build the app
 
 ```sh

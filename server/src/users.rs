@@ -360,8 +360,37 @@ pub async fn export(db: &Db, user_id: i64) -> Result<Option<serde_json::Value>, 
     let mut completions: Vec<crate::model::Completion> = sqlx::query_as("SELECT item_id, date, completed_at, updated_at, deleted_at, seq FROM completions WHERE user_id = ?")
         .bind(user_id).fetch_all(&mut *tx).await?;
     completions.sort_by(|a, b| (&a.item_id, &a.date).cmp(&(&b.item_id, &b.date)));
+    // TRACK-112: the scored perfect-day record, so an export restored elsewhere keeps the
+    // bonuses already earned. Absent on a database that predates migration 0018.
+    let scored_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stats_perfect_day')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let scored: Option<(Option<String>, Vec<String>)> = if scored_present {
+        let state: Option<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT perfect_seeded, perfect_through FROM stats_state WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match state {
+            Some((1, through)) => {
+                let dates: Vec<String> = sqlx::query_scalar(
+                    "SELECT date FROM stats_perfect_day WHERE user_id = ? ORDER BY date",
+                )
+                .bind(user_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                Some((through, dates))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     tx.commit().await?;
-    Ok(Some(serde_json::json!({
+    let mut doc = serde_json::json!({
         "format": "bread-tracker-export",
         "version": 1,
         "exported_at": crate::store::now_ms(),
@@ -378,7 +407,12 @@ pub async fn export(db: &Db, user_id: i64) -> Result<Option<serde_json::Value>, 
             .collect::<Vec<_>>(),
         "items": items,
         "completions": completions,
-    })))
+    });
+    if let Some((through, dates)) = scored {
+        doc["scored_through"] = serde_json::json!(through);
+        doc["scored_perfect_days"] = serde_json::json!(dates);
+    }
+    Ok(Some(doc))
 }
 
 #[cfg(test)]

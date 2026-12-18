@@ -19,6 +19,9 @@ class TodayScreen extends ConsumerWidget {
     final comps =
         ref.watch(completionsProvider).value ?? const <CompletionRow>[];
     final today = ref.watch(todayProvider);
+    final links =
+        ref.watch(familyLinksProvider).value ?? const <FamilyLinkRow>[];
+    final ownId = ref.watch(storeProvider).account?.userId;
     final selected = ref.watch(selectedDayProvider);
     final stats = ref.watch(statsProvider);
     final ctl = ref.read(controllerProvider);
@@ -159,6 +162,7 @@ class TodayScreen extends ConsumerWidget {
                 padding: const EdgeInsets.only(bottom: 8),
                 child: TickRow(
                   title: c.name,
+                  subtitle: assignedByLabel(links, c.createdBy, ownId),
                   done: doneIds.contains(c.id),
                   onTap: (pos) => ctl.toggle(c, selected, at: pos),
                   trailing: c.remindTime == null
@@ -184,6 +188,7 @@ class TodayScreen extends ConsumerWidget {
                 padding: const EdgeInsets.only(bottom: 8),
                 child: _HabitCard(
                   habit: h,
+                  subtitle: assignedByLabel(links, h.createdBy, ownId),
                   done: doneIds.contains(h.id),
                   streak: stats.streaks[h.id] ?? 0,
                   weekDone: [
@@ -324,6 +329,7 @@ class _DayChip extends StatelessWidget {
 class _HabitCard extends StatelessWidget {
   const _HabitCard({
     required this.habit,
+    this.subtitle,
     required this.done,
     required this.streak,
     required this.weekDone,
@@ -331,6 +337,7 @@ class _HabitCard extends StatelessWidget {
     required this.onTap,
   });
   final ItemRow habit;
+  final String? subtitle;
   final bool done;
   final int streak, selectedIndex;
   final List<bool> weekDone;
@@ -347,6 +354,7 @@ class _HabitCard extends StatelessWidget {
           TickRow(
             bare: true,
             title: habit.name,
+            subtitle: subtitle,
             done: done,
             onTap: onTap,
             trailing: Row(

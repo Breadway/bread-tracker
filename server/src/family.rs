@@ -16,9 +16,10 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use crate::auth::{hash, normalize_code, CallerIdentity, CODE_ALPHABET};
 use crate::config::Limits;
 use crate::db::Db;
-use crate::model::{valid_permission, Completion, Item};
+use crate::model::{valid_permission, Completion, Item, PERMISSIONS};
 use crate::store::{
-    apply_item_ledger, first_seen_date, next_seq, now_ms, LedgerItem, COMPLETION_COLS, ITEM_COLS,
+    apply_item_ledger, first_seen_date, freeze_ended_days, next_seq, now_ms, LedgerItem,
+    COMPLETION_COLS, ITEM_COLS,
 };
 use crate::xp;
 
@@ -58,6 +59,10 @@ pub struct LinkInfo {
     pub status: String,
     pub permission: String,
     pub notify_on_complete: bool,
+    /// The other party's account id: the child when the caller is the parent, the parent
+    /// when the caller is the child. Clients need it to address the per-child routes and to
+    /// label items by who created them; display names alone collide.
+    pub other_id: i64,
     pub other_name: String,
     pub created_at: i64,
     pub accepted_at: Option<i64>,
@@ -335,6 +340,7 @@ async fn link_info(
                 l.status,
                 l.default_permission AS permission,
                 l.notify_on_complete,
+                CASE WHEN l.parent_id = ? THEN l.child_id ELSE l.parent_id END AS other_id,
                 CASE WHEN l.parent_id = ? THEN c.name ELSE p.name END AS other_name,
                 l.created_at, l.accepted_at, l.revoked_at, l.pending_expires_at
          FROM family_links l
@@ -342,6 +348,7 @@ async fn link_info(
          JOIN users c ON c.id = l.child_id
          WHERE l.id = ? AND (l.parent_id = ? OR l.child_id = ?)",
     )
+    .bind(user_id)
     .bind(user_id)
     .bind(user_id)
     .bind(link_id)
@@ -359,6 +366,7 @@ pub async fn links_for(db: &Db, user_id: i64) -> Result<Vec<LinkInfo>, sqlx::Err
                 l.status,
                 l.default_permission AS permission,
                 l.notify_on_complete,
+                CASE WHEN l.parent_id = ? THEN l.child_id ELSE l.parent_id END AS other_id,
                 CASE WHEN l.parent_id = ? THEN c.name ELSE p.name END AS other_name,
                 l.created_at, l.accepted_at, l.revoked_at, l.pending_expires_at
          FROM family_links l
@@ -367,6 +375,7 @@ pub async fn links_for(db: &Db, user_id: i64) -> Result<Vec<LinkInfo>, sqlx::Err
          WHERE l.parent_id = ? OR l.child_id = ?
          ORDER BY l.created_at DESC, l.id DESC",
     )
+    .bind(user_id)
     .bind(user_id)
     .bind(user_id)
     .bind(user_id)
@@ -812,6 +821,13 @@ async fn clear_provenance(
     child_id: i64,
     parent_id: i64,
 ) -> Result<(), sqlx::Error> {
+    // The child's pull is cursor-based on seq, so clearing provenance in place would be
+    // invisible to an incremental pull: the row keeps its old seq and is never resent, and
+    // the child keeps the stale parent provenance (and its restrictions) forever. Bump the
+    // affected rows past every current cursor first, while created_by still names the
+    // parent, exactly like a permission change does (bump_creator_items_seq). updated_at is
+    // deliberately untouched: owning the item as your own is not an edit the child made.
+    bump_creator_items_seq(tx, child_id, parent_id).await?;
     sqlx::query(
         "UPDATE items SET created_by = ?, permission_override = NULL
          WHERE user_id = ? AND created_by = ?",
@@ -905,6 +921,9 @@ pub struct ItemPatch {
     pub due_date: Option<Option<String>>,
     pub sort: Option<i64>,
     pub active: Option<bool>,
+    /// Per-item permission override: outer `None` leaves the stored override alone,
+    /// `Some(None)` clears it back to the link default, `Some(Some(level))` sets it.
+    pub permission_override: Option<Option<String>>,
 }
 
 impl ItemPatch {
@@ -917,6 +936,7 @@ impl ItemPatch {
             && self.due_date.is_none()
             && self.sort.is_none()
             && self.active.is_none()
+            && self.permission_override.is_none()
     }
 
     fn apply(&self, item: &mut Item) {
@@ -943,6 +963,9 @@ impl ItemPatch {
         }
         if let Some(active) = self.active {
             item.active = active;
+        }
+        if let Some(override_level) = &self.permission_override {
+            item.permission_override = override_level.clone();
         }
     }
 }
@@ -989,6 +1012,14 @@ pub async fn create_item(
     if let Err(message) = item.validate(today) {
         return Ok(ItemWriteOutcome::Invalid(message));
     }
+    if let Some(level) = &item.permission_override {
+        if !valid_permission(level) {
+            return Ok(ItemWriteOutcome::Invalid(format!(
+                "permission_override must be one of {}",
+                PERMISSIONS.join(", ")
+            )));
+        }
+    }
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE user_id = ? AND id = ?)")
             .bind(child_id)
@@ -1016,7 +1047,7 @@ pub async fn create_item(
         "INSERT INTO items (user_id, id, kind, name, weekdays, remind_time, points, due_date,
                             sort, active, updated_at, deleted_at, created_on, created_by,
                             permission_override, seq)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
     )
     .bind(child_id)
     .bind(&item.id)
@@ -1031,11 +1062,17 @@ pub async fn create_item(
     .bind(now)
     .bind(&created_on)
     .bind(parent_id)
+    .bind(&item.permission_override)
     .bind(seq)
     .execute(&mut *tx)
     .await?;
     let current = LedgerItem::from_write(item, Some(created_on.clone()));
     apply_item_ledger(&mut tx, child_id, &item.id, None, &current).await?;
+    // TRACK-112: a parent write is a write like any other, so it also freezes the child's
+    // ended days under the definitions as they stood before this write.
+    if let Some(day) = xp::parse(&created_on) {
+        freeze_ended_days(&mut tx, child_id, day, &HashMap::new()).await?;
+    }
     let stored = Item {
         id: item.id.clone(),
         kind: item.kind.clone(),
@@ -1050,8 +1087,11 @@ pub async fn create_item(
         deleted_at: None,
         created_on: Some(created_on),
         created_by: Some(parent_id),
-        permission_override: None,
-        effective_permission: Some(permission),
+        permission_override: item.permission_override.clone(),
+        effective_permission: Some(
+            effective_permission(item.permission_override.as_deref(), Some(&permission))
+                .expect("an active link always yields a level"),
+        ),
         seq,
     };
     tx.commit().await?;
@@ -1100,13 +1140,22 @@ pub async fn update_item(
     if let Err(message) = stored.validate(today) {
         return Ok(ItemWriteOutcome::Invalid(message));
     }
+    if let Some(level) = &stored.permission_override {
+        if !valid_permission(level) {
+            return Ok(ItemWriteOutcome::Invalid(format!(
+                "permission_override must be one of {}",
+                PERMISSIONS.join(", ")
+            )));
+        }
+    }
     let now = now_ms();
     stored.updated_at = now;
     stored.deleted_at = None;
     let seq = next_seq(&mut tx).await?;
     sqlx::query(
         "UPDATE items SET kind = ?, name = ?, weekdays = ?, remind_time = ?, points = ?,
-                          due_date = ?, sort = ?, active = ?, updated_at = ?, seq = ?
+                          due_date = ?, sort = ?, active = ?, permission_override = ?,
+                          updated_at = ?, seq = ?
          WHERE user_id = ? AND id = ? AND created_by = ?",
     )
     .bind(&stored.kind)
@@ -1117,6 +1166,7 @@ pub async fn update_item(
     .bind(&stored.due_date)
     .bind(stored.sort)
     .bind(stored.active)
+    .bind(&stored.permission_override)
     .bind(now)
     .bind(seq)
     .bind(child_id)
@@ -1127,6 +1177,15 @@ pub async fn update_item(
     let previous = LedgerItem::from_item(&previous_item);
     let current = LedgerItem::from_item(&stored);
     apply_item_ledger(&mut tx, child_id, item_id, Some(&previous), &current).await?;
+    // TRACK-112: freeze ended days under the pre-edit definition, so this edit cannot
+    // rescore a day that already ended.
+    freeze_ended_days(
+        &mut tx,
+        child_id,
+        today,
+        &HashMap::from([(item_id.to_string(), previous_item)]),
+    )
+    .await?;
     stored.seq = seq;
     stored.effective_permission = Some(
         effective_permission(stored.permission_override.as_deref(), Some(&permission))
@@ -1189,6 +1248,18 @@ pub async fn delete_item(
         ..previous.clone()
     };
     apply_item_ledger(&mut tx, child_id, item_id, Some(&previous), &current).await?;
+    // TRACK-112: freeze ended days under the pre-delete definition, so deleting the item
+    // cannot revoke a perfect day it already earned.
+    let delete_today_s = first_seen_date(&mut tx, child_id).await?;
+    if let Some(day) = xp::parse(&delete_today_s) {
+        freeze_ended_days(
+            &mut tx,
+            child_id,
+            day,
+            &HashMap::from([(item_id.to_string(), stored)]),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(ItemWriteOutcome::Deleted)
 }

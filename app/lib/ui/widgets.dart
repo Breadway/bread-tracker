@@ -2,7 +2,24 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../data/database.dart';
 import '../theme.dart';
+
+/// "Assigned by Mum" for an item a parent created, or null for the user's own items
+/// (TRACK-60). The name comes from the cached link roster; without it, a generic label.
+String? assignedByLabel(
+  List<FamilyLinkRow> links,
+  int? createdBy,
+  int? ownUserId,
+) {
+  if (createdBy == null || createdBy == ownUserId) return null;
+  for (final l in links) {
+    if (l.direction == 'child' && l.otherId == createdBy) {
+      return 'Assigned by ${l.otherName}';
+    }
+  }
+  return 'Assigned by a parent';
+}
 
 class SectionHeader extends StatelessWidget {
   const SectionHeader(this.title, {super.key, this.trailing});

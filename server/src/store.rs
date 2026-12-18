@@ -12,6 +12,47 @@ use crate::xp;
 
 const DAY_MS: i64 = 86_400_000;
 
+/// TRACK-73 policy: how long a tombstone must age, on top of the all-device acknowledgement
+/// gate, before its row may be pruned into `deleted_rows`. Ninety days is deliberately long:
+/// a phone can stay offline for a school term, storage is already bounded by the per-user row
+/// ceilings, and pruning early buys almost nothing. The age basis is the tombstone's own
+/// `deleted_at`, so an ancient tombstone becomes eligible as soon as the last device acks.
+pub const TOMBSTONE_RETENTION_MS: i64 = 90 * DAY_MS;
+
+/// TRACK-73 policy: how long a compact `deleted_rows` record is kept after pruning. Four
+/// hundred days covers a full annual cycle of device replacement and sits well beyond the
+/// tombstone floor, so the resurrection guard outlives the data it guards by a wide margin.
+/// Expiry only reopens resurrection for pushes older than this window; the per-user horizon
+/// in `sync_horizons` never expires and keeps forcing full resyncs below it.
+pub const DELETED_SET_RETENTION_MS: i64 = 400 * DAY_MS;
+
+/// The `deleted_rows.row_key` for an item: its id.
+fn deleted_item_key(item_id: &str) -> String {
+    item_id.to_string()
+}
+
+/// The `deleted_rows.row_key` for a completion: item id and date joined by a unit separator,
+/// which cannot appear in a uuid or a `YYYY-MM-DD` date.
+fn deleted_completion_key(item_id: &str, date: &str) -> String {
+    format!("{item_id}\u{1f}{date}")
+}
+
+/// TRACK-73: record that a device has applied every change up to `since`. The caller passes
+/// the cursor the device presented on a sync request, capped here at the current global
+/// counter so a bogus future cursor cannot ack writes it never saw. Monotonic: a stale
+/// request never moves the acknowledgement backwards.
+pub async fn record_device_ack(db: &Db, device_id: &str, since: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE devices SET ack_seq = MAX(ack_seq, MIN(?, (SELECT val FROM meta WHERE key = 'seq'))) \
+         WHERE id = ?",
+    )
+    .bind(since)
+    .bind(device_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -436,8 +477,231 @@ pub(crate) async fn apply_item_ledger(
     Ok(())
 }
 
+/// TRACK-112 scored state: `(seeded, watermark)` from `stats_state`, or `None` when this
+/// database predates migration 0018 (a partial-migrator test database), in which case there is
+/// nothing to freeze and every date scores live exactly as before.
+async fn scored_watermark_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<Option<(bool, Option<NaiveDate>)>, sqlx::Error> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stats_perfect_day')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !present {
+        return Ok(None);
+    }
+    let row: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT perfect_seeded, perfect_through FROM stats_state WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(Some(match row {
+        Some((seeded, through)) => (seeded != 0, through.as_deref().and_then(xp::parse)),
+        // No state row yet: unseeded, and the freeze below will seed it.
+        None => (false, None),
+    }))
+}
+
+/// The full scored record for one user: seeded flag, watermark and the dates that scored
+/// perfect. `None` only on a database without migration 0018.
+pub(crate) async fn scored_state_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<Option<(bool, Option<NaiveDate>, std::collections::BTreeSet<String>)>, sqlx::Error> {
+    let Some((seeded, through)) = scored_watermark_on(conn, user_id).await? else {
+        return Ok(None);
+    };
+    let dates: Vec<String> = sqlx::query_scalar(STATS_PERFECT_SQL)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(Some((seeded, through, dates.into_iter().collect())))
+}
+
+/// The scored record as the sync wire sends it: `(through, perfect dates)`, both empty when
+/// the account is unseeded or the database predates migration 0018.
+pub(crate) async fn scored_response_record(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<(Option<String>, Vec<String>), sqlx::Error> {
+    if let Some((true, through, perfect)) = scored_state_on(conn, user_id).await? {
+        return Ok((
+            through.map(|d| d.format("%Y-%m-%d").to_string()),
+            perfect.into_iter().collect(),
+        ));
+    }
+    Ok((None, Vec::new()))
+}
+
+/// Whether a write ending on `today` (the user's local date) must freeze ended days first:
+/// the account is unseeded, or the watermark has not reached yesterday yet.
+pub(crate) async fn scored_freeze_needed(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    today: NaiveDate,
+) -> Result<bool, sqlx::Error> {
+    Ok(match scored_watermark_on(conn, user_id).await? {
+        Some((seeded, through)) => !seeded || through.is_none_or(|t| t < today - Duration::days(1)),
+        None => false,
+    })
+}
+
+/// Score every ended date after the watermark exactly once and persist the perfect ones
+/// (TRACK-112).
+///
+/// Called at the end of a write transaction, after the batch's completions are in the ledger
+/// (late-arriving ticks for an ended day still count) but with item definitions viewed as they
+/// were before the write: `pre_write_items` holds the stored rows of items this write changed,
+/// and those replace the just-written definitions for the evaluation. A weekday edit,
+/// deactivation or delete that arrives after a day ended therefore cannot rescore that day in
+/// either direction. Dates with no live completions cannot be perfect and need no evaluation;
+/// the watermark jumping past them records that. The cost is one pass over the candidate dates
+/// (distinct completion dates after the watermark), paid at most once per day per user because
+/// the watermark then sits at yesterday.
+pub(crate) async fn freeze_ended_days(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    today: NaiveDate,
+    pre_write_items: &HashMap<String, Item>,
+) -> Result<(), sqlx::Error> {
+    let Some((seeded, through)) = scored_watermark_on(conn, user_id).await? else {
+        return Ok(());
+    };
+    let yesterday = today - Duration::days(1);
+    if seeded && through.is_some_and(|t| t >= yesterday) {
+        return Ok(());
+    }
+    let today_s = today.format("%Y-%m-%d").to_string();
+    let mut sql =
+        String::from("SELECT DISTINCT date FROM stats_item_date WHERE user_id = ? AND date < ?");
+    if let Some(t) = through {
+        sql.push_str(" AND date > ?");
+        let after = t.format("%Y-%m-%d").to_string();
+        let candidates: Vec<String> = sqlx::query_scalar(&sql)
+            .bind(user_id)
+            .bind(&today_s)
+            .bind(after)
+            .fetch_all(&mut *conn)
+            .await?;
+        return freeze_candidates(
+            conn,
+            user_id,
+            seeded,
+            yesterday,
+            candidates,
+            pre_write_items,
+        )
+        .await;
+    }
+    let candidates: Vec<String> = sqlx::query_scalar(&sql)
+        .bind(user_id)
+        .bind(&today_s)
+        .fetch_all(&mut *conn)
+        .await?;
+    freeze_candidates(
+        conn,
+        user_id,
+        seeded,
+        yesterday,
+        candidates,
+        pre_write_items,
+    )
+    .await
+}
+
+async fn freeze_candidates(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    seeded: bool,
+    yesterday: NaiveDate,
+    candidates: Vec<String>,
+    pre_write_items: &HashMap<String, Item>,
+) -> Result<(), sqlx::Error> {
+    // Seeding an account that predates the freeze must not seal dates it has no candidates
+    // for yet: a fresh database seeds with no history, and the first push can still carry a
+    // whole past history. So a seed advances the watermark only to the latest date it actually
+    // evaluated (or leaves it unset when there was nothing to evaluate); a normal freeze, by
+    // contrast, settles everything up to yesterday because the account is in steady state and
+    // an ended day with no completions is settled not-perfect.
+    let through_new = if seeded {
+        Some(yesterday)
+    } else {
+        candidates.iter().filter_map(|d| xp::parse(d)).max()
+    };
+    // The definition view: items as stored now, with the pre-write rows of changed items put
+    // back, so this write's own definition edits cannot rescore an ended day.
+    let stored: Vec<Item> =
+        sqlx::query_as::<_, Item>(&format!("SELECT {ITEM_COLS} FROM items WHERE user_id = ?"))
+            .bind(user_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut view: HashMap<String, Item> = stored.into_iter().map(|i| (i.id.clone(), i)).collect();
+    for (id, item) in pre_write_items {
+        view.insert(id.clone(), item.clone());
+    }
+    for date_s in candidates {
+        let Some(day) = xp::parse(&date_s) else {
+            continue;
+        };
+        let done: HashSet<String> = sqlx::query_scalar(
+            "SELECT item_id FROM stats_item_date WHERE user_id = ? AND date = ?",
+        )
+        .bind(user_id)
+        .bind(&date_s)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        let scheduled: Vec<&Item> = view
+            .values()
+            .filter(|i| {
+                xp::scheduled_on_parts(
+                    &i.kind,
+                    i.weekdays,
+                    i.active,
+                    i.deleted_at.is_some(),
+                    i.created_on.as_deref(),
+                    day,
+                )
+            })
+            .collect();
+        if !scheduled.is_empty() && scheduled.iter().all(|i| done.contains(&i.id)) {
+            sqlx::query("INSERT OR IGNORE INTO stats_perfect_day (user_id, date) VALUES (?, ?)")
+                .bind(user_id)
+                .bind(&date_s)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    let through_s = through_new.map(|d| d.format("%Y-%m-%d").to_string());
+    let updated = sqlx::query(
+        "UPDATE stats_state SET perfect_seeded = 1, perfect_through = ?
+         WHERE user_id = ?",
+    )
+    .bind(&through_s)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        sqlx::query(
+            "INSERT INTO stats_state (user_id, built, perfect_seeded, perfect_through)
+             VALUES (?, 0, 1, ?)",
+        )
+        .bind(user_id)
+        .bind(&through_s)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Base XP, day and schedule queries. Kept as constants so `/stats` and its query-plan test
 /// execute exactly the same statements.
+const STATS_PERFECT_SQL: &str =
+    "SELECT date FROM stats_perfect_day WHERE user_id = ? ORDER BY date";
 const STATS_XP_SQL: &str = "SELECT COALESCE((SELECT xp_base FROM stats_user WHERE user_id = ?), 0)";
 const STATS_DAYS_SQL: &str =
     "SELECT date, done_scheduled FROM stats_day WHERE user_id = ? ORDER BY date";
@@ -558,8 +822,29 @@ impl UserDb {
                 q = q.bind(*id);
             }
             let known: HashSet<String> = q.fetch_all(&mut *tx).await?.into_iter().collect();
-            if unknown.iter().any(|id| !known.contains(*id)) {
-                return Err(PushError::UnknownItem);
+            // TRACK-73: an item whose tombstone was pruned counts as known-deleted, exactly
+            // like a retained tombstone, so an old offline client's completion still syncs
+            // instead of rejecting its whole batch. The compact deleted record is the proof.
+            let missing: Vec<&str> = unknown
+                .iter()
+                .copied()
+                .filter(|id| !known.contains(*id))
+                .collect();
+            if !missing.is_empty() {
+                let placeholders = vec!["?"; missing.len()].join(",");
+                let sql = format!(
+                    "SELECT row_key FROM deleted_rows \
+                     WHERE user_id = ? AND kind = 'item' AND row_key IN ({placeholders})"
+                );
+                let mut q = sqlx::query_scalar::<_, String>(&sql).bind(self.user_id);
+                for id in &missing {
+                    q = q.bind(*id);
+                }
+                let known_deleted: HashSet<String> =
+                    q.fetch_all(&mut *tx).await?.into_iter().collect();
+                if missing.iter().any(|id| !known_deleted.contains(*id)) {
+                    return Err(PushError::UnknownItem);
+                }
             }
         }
 
@@ -568,6 +853,25 @@ impl UserDb {
         // legacy NULL, so a later push can never move the day an item starts counting toward
         // perfect days and retroactively rescore history.
         let first_seen = first_seen_date(&mut tx, self.user_id).await?;
+        // TRACK-112: if this write is the first since a day ended, capture the pre-write item
+        // definitions so the ended day can be frozen under them at the end of the transaction,
+        // after this batch's completions (possibly late ticks) are in the ledger.
+        let scored_today = xp::parse(&first_seen);
+        let freeze_needed = match scored_today {
+            Some(day) => scored_freeze_needed(&mut tx, self.user_id, day).await?,
+            None => false,
+        };
+        let pre_write_items: HashMap<String, Item> = if freeze_needed {
+            let stored: Vec<Item> = sqlx::query_as::<_, Item>(&format!(
+                "SELECT {ITEM_COLS} FROM items WHERE user_id = ?"
+            ))
+            .bind(self.user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            stored.into_iter().map(|i| (i.id.clone(), i)).collect()
+        } else {
+            HashMap::new()
+        };
         let mut refused = Vec::new();
         // A child may have several active parents; resolve each parent's default once.
         let mut link_defaults: HashMap<i64, Option<String>> = HashMap::new();
@@ -582,6 +886,79 @@ impl UserDb {
             .await?;
             if existing.as_ref().is_some_and(|e| e.updated_at >= updated) {
                 continue;
+            }
+
+            // TRACK-73: a pruned tombstone survives as a compact deleted record. A push that
+            // is not newer than the deletion is stale (an offline or restored client that
+            // never saw the delete): refuse it row-by-row by reinserting the tombstone from
+            // the incoming fields, so the deletion propagates to every client in this same
+            // response instead of resurrecting. A push newer than the deletion is a genuine
+            // recreate under last-write-wins and clears the compact record.
+            if existing.is_none() {
+                let deleted: Option<(i64, i64)> = sqlx::query_as(
+                    "SELECT deleted_at, seq FROM deleted_rows \
+                     WHERE user_id = ? AND kind = 'item' AND row_key = ?",
+                )
+                .bind(self.user_id)
+                .bind(&it.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((deleted_at, _)) = deleted {
+                    if updated > deleted_at {
+                        sqlx::query(
+                            "DELETE FROM deleted_rows \
+                             WHERE user_id = ? AND kind = 'item' AND row_key = ?",
+                        )
+                        .bind(self.user_id)
+                        .bind(&it.id)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        let seq = next_seq(&mut tx).await?;
+                        let created_on =
+                            Some(it.created_on.clone().unwrap_or_else(|| first_seen.clone()));
+                        sqlx::query(
+                            "INSERT INTO items (user_id, id, kind, name, weekdays, remind_time, points, due_date, sort, active, updated_at, deleted_at, created_on, created_by, seq)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             ON CONFLICT(user_id, id) DO UPDATE SET
+                               kind = excluded.kind, name = excluded.name, weekdays = excluded.weekdays,
+                               remind_time = excluded.remind_time, points = excluded.points, due_date = excluded.due_date,
+                               sort = excluded.sort, active = excluded.active, updated_at = excluded.updated_at,
+                               deleted_at = excluded.deleted_at, seq = excluded.seq",
+                        )
+                        .bind(self.user_id)
+                        .bind(&it.id)
+                        .bind(&it.kind)
+                        .bind(it.name.trim())
+                        .bind(it.weekdays)
+                        .bind(&it.remind_time)
+                        .bind(it.points)
+                        .bind(&it.due_date)
+                        .bind(it.sort)
+                        .bind(it.active)
+                        .bind(deleted_at)
+                        .bind(deleted_at)
+                        .bind(created_on.clone())
+                        .bind(self.user_id)
+                        .bind(seq)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "DELETE FROM deleted_rows \
+                             WHERE user_id = ? AND kind = 'item' AND row_key = ?",
+                        )
+                        .bind(self.user_id)
+                        .bind(&it.id)
+                        .execute(&mut *tx)
+                        .await?;
+                        let current = LedgerItem {
+                            deleted_at: Some(deleted_at),
+                            ..LedgerItem::from_write(it, created_on)
+                        };
+                        apply_item_ledger(&mut tx, self.user_id, &it.id, None, &current).await?;
+                        continue;
+                    }
+                }
             }
 
             // TRACK-57: an item a parent assigned stays server-enforced per field. The caller
@@ -700,6 +1077,60 @@ impl UserDb {
             if existing.as_ref().is_some_and(|e| e.0 >= updated) {
                 continue;
             }
+            // TRACK-73: the completion counterpart of the item guard above. A stale push for
+            // a pruned completion tombstone reinserts the tombstone so it propagates in this
+            // response; a push newer than the deletion is a genuine re-tick and clears the
+            // compact record. Completions are never refused as a batch for this.
+            if existing.is_none() {
+                let key = deleted_completion_key(&c.item_id, &c.date);
+                let deleted: Option<(i64, i64)> = sqlx::query_as(
+                    "SELECT deleted_at, seq FROM deleted_rows \
+                     WHERE user_id = ? AND kind = 'completion' AND row_key = ?",
+                )
+                .bind(self.user_id)
+                .bind(&key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((deleted_at, _)) = deleted {
+                    if updated > deleted_at {
+                        sqlx::query(
+                            "DELETE FROM deleted_rows \
+                             WHERE user_id = ? AND kind = 'completion' AND row_key = ?",
+                        )
+                        .bind(self.user_id)
+                        .bind(&key)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        let seq = next_seq(&mut tx).await?;
+                        sqlx::query(
+                            "INSERT INTO completions (user_id, item_id, date, completed_at, updated_at, deleted_at, seq)
+                             VALUES (?, ?, ?, ?, ?, ?, ?)
+                             ON CONFLICT(user_id, item_id, date) DO UPDATE SET
+                               completed_at = excluded.completed_at, updated_at = excluded.updated_at,
+                               deleted_at = excluded.deleted_at, seq = excluded.seq",
+                        )
+                        .bind(self.user_id)
+                        .bind(&c.item_id)
+                        .bind(&c.date)
+                        .bind(c.completed_at.min(ceiling))
+                        .bind(deleted_at)
+                        .bind(deleted_at)
+                        .bind(seq)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "DELETE FROM deleted_rows \
+                             WHERE user_id = ? AND kind = 'completion' AND row_key = ?",
+                        )
+                        .bind(self.user_id)
+                        .bind(&key)
+                        .execute(&mut *tx)
+                        .await?;
+                        continue;
+                    }
+                }
+            }
             let item: Option<CompletionItemRow> = sqlx::query_as(
                 "SELECT kind, weekdays, points, active, deleted_at, created_on, created_by
                  FROM items WHERE user_id = ? AND id = ?",
@@ -708,9 +1139,28 @@ impl UserDb {
             .bind(&c.item_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((kind, weekdays, points, active, item_deleted, created_on, created_by)) = item
-            else {
-                return Err(PushError::UnknownItem);
+            // TRACK-73: a completion for a pruned item is known-deleted, like a completion
+            // for a retained tombstone. The synthetic row is deleted and contributes no XP
+            // or schedule, matching what a rebuild computes for the same stored rows.
+            let (kind, weekdays, points, active, item_deleted, created_on, created_by) = match item
+            {
+                Some(row) => row,
+                None => {
+                    let known_deleted: Option<i64> = sqlx::query_scalar(
+                        "SELECT deleted_at FROM deleted_rows \
+                             WHERE user_id = ? AND kind = 'item' AND row_key = ?",
+                    )
+                    .bind(self.user_id)
+                    .bind(&c.item_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match known_deleted {
+                        Some(deleted_at) => {
+                            (String::new(), 0, 0, false, Some(deleted_at), None, None)
+                        }
+                        None => return Err(PushError::UnknownItem),
+                    }
+                }
             };
             if existing.is_none() {
                 if completion_count >= limits.max_completions {
@@ -846,6 +1296,11 @@ impl UserDb {
             }
         }
 
+        if freeze_needed {
+            if let Some(day) = scored_today {
+                freeze_ended_days(&mut tx, self.user_id, day, &pre_write_items).await?;
+            }
+        }
         tx.commit().await?;
         Ok(refused)
     }
@@ -864,7 +1319,19 @@ impl UserDb {
         let cursor: i64 = sqlx::query_scalar("SELECT val FROM meta WHERE key = 'seq'")
             .fetch_one(&mut *tx)
             .await?;
-        let since = if since > cursor { 0 } else { since };
+        // TRACK-73: a cursor below the pruning horizon would silently skip tombstones pruned
+        // from the retained rows, so it takes the same whole-snapshot path as a cursor above
+        // the counter, flagged full_resync. A zero cursor is a fresh or re-paired client and
+        // already receives everything retained, so it is not flagged.
+        let horizon: i64 =
+            sqlx::query_scalar("SELECT horizon_seq FROM sync_horizons WHERE user_id = ?")
+                .bind(self.user_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(0);
+        let stale_cursor = since > 0 && since < horizon;
+        let full_resync = stale_cursor || since > cursor;
+        let since = if full_resync { 0 } else { since };
         let mut items = sqlx::query_as::<_, Item>(&pull_sql("items", ITEM_COLS))
             .bind(self.user_id)
             .bind(since)
@@ -882,6 +1349,11 @@ impl UserDb {
                 .bind(cursor)
                 .fetch_all(&mut *tx)
                 .await?;
+        // TRACK-112: the scored record rides every response in the same snapshot, so the
+        // client settles past days exactly as the server does. Unseeded accounts send no
+        // watermark and the client keeps scoring live, as with a pre-freeze server.
+        let (scored_through, scored_perfect_days) =
+            scored_response_record(&mut tx, self.user_id).await?;
         tx.commit().await?;
         Ok(SyncResponse {
             epoch: None,
@@ -889,6 +1361,10 @@ impl UserDb {
             items,
             completions,
             refused: Vec::new(),
+            scored_through,
+            scored_perfect_days,
+            full_resync,
+            horizon: (horizon > 0).then_some(horizon),
             server_time: now_ms(),
         })
     }
@@ -1001,16 +1477,40 @@ impl UserDb {
             .fetch_all(&mut *tx)
             .await?;
 
+        // TRACK-112: dates at or before the scored watermark are settled by the persisted
+        // record, never by the current schedule ledger, so an edit after the day ended cannot
+        // revoke or create the bonus. An unseeded account (before the one-time seed) scores
+        // live, exactly as it did before the upgrade.
+        let (scored_seeded, scored_through, scored_perfect) =
+            scored_state_on(&mut tx, self.user_id)
+                .await?
+                .unwrap_or_default();
         let mut perfect_days = Vec::new();
         for (date, done) in days {
             let Some(day) = xp::parse(&date) else {
                 continue;
             };
-            let weekday = day.weekday().num_days_from_monday() as usize;
-            let on_date = scheduled[weekday] - excluded_on(weekday, day);
-            if done > 0 && done == on_date {
+            let settled = scored_seeded && scored_through.is_some_and(|through| day <= through);
+            let perfect = if settled {
+                scored_perfect.contains(&date)
+            } else {
+                let weekday = day.weekday().num_days_from_monday() as usize;
+                let on_date = scheduled[weekday] - excluded_on(weekday, day);
+                done > 0 && done == on_date
+            };
+            if perfect {
                 perfect_days.push(date);
             }
+        }
+        if scored_seeded {
+            // A scored perfect day can outlive its ledger candidate row (its item was
+            // deleted), so union the persisted set in.
+            for date in &scored_perfect {
+                if !perfect_days.contains(date) {
+                    perfect_days.push(date.clone());
+                }
+            }
+            perfect_days.sort();
         }
 
         let mut streaks = BTreeMap::new();
@@ -1070,6 +1570,7 @@ impl UserDb {
             STATS_SCHEDULE_SQL,
             STATS_SCHEDULE_CREATED_SQL,
             STATS_HABITS_SQL,
+            STATS_PERFECT_SQL,
         ] {
             let rows: Vec<(i64, i64, i64, String)> =
                 sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -1187,7 +1688,44 @@ impl UserDb {
         .bind(self.user_id)
         .execute(&mut *tx)
         .await?;
+        // TRACK-112: a rebuild recomputes the live ledger but never rewrites scored days.
+        // Dates no write has frozen yet are scored now under the current definitions, which
+        // is also the one-time seed for an account that predates migration 0018.
+        let today_s = first_seen_date(&mut tx, self.user_id).await?;
+        if let Some(day) = xp::parse(&today_s) {
+            freeze_ended_days(&mut tx, self.user_id, day, &HashMap::new()).await?;
+        }
         tx.commit().await
+    }
+
+    /// Seed (or advance) this user's scored perfect days from retained history.
+    ///
+    /// The one-time upgrade path: every ended date is evaluated under the definitions stored
+    /// right now, which is exactly what the pre-TRACK-112 rules computed, so seeding changes
+    /// no existing score. Already-scored dates are untouched, so this is a no-op for an
+    /// account whose watermark is current.
+    pub async fn seed_scored_perfect_days(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+            .bind(self.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !exists {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let today_s = first_seen_date(&mut tx, self.user_id).await?;
+        if let Some(day) = xp::parse(&today_s) {
+            freeze_ended_days(&mut tx, self.user_id, day, &HashMap::new()).await?;
+        }
+        tx.commit().await
+    }
+
+    /// This user's scored record `(through, perfect dates)` for tests and exports.
+    /// `(None, [])` on a database without migration 0018 or before seeding.
+    pub async fn scored_record(&self) -> Result<(Option<String>, Vec<String>), sqlx::Error> {
+        let mut conn = self.db.acquire().await?;
+        scored_response_record(&mut conn, self.user_id).await
     }
 
     /// Items the scheduler can remind about, instead of loading every row each tick.
@@ -1277,11 +1815,14 @@ pub struct Pruned {
     pub completions: u64,
     pub pairing_codes: u64,
     pub family_alerts: u64,
+    /// TRACK-73: compact deleted records expired this pass.
+    pub deleted_rows: u64,
 }
 
 /// Delete expired pairing and reminder bookkeeping, plus resolved family alerts older than the
-/// dedupe horizon. Tombstones stay until the protocol offers device cursor acknowledgements or
-/// a forced-full-resync contract.
+/// dedupe horizon. Tombstones are pruned only under the TRACK-73 gate in
+/// [`prune_tombstones`]: every device of the user must have acknowledged past the tombstone
+/// and it must be older than [`TOMBSTONE_RETENTION_MS`].
 pub async fn prune(db: &Db, now: i64) -> Result<Pruned, sqlx::Error> {
     let day_before_yesterday = (chrono::DateTime::from_timestamp_millis(now)
         .unwrap_or_default()
@@ -1306,12 +1847,140 @@ pub async fn prune(db: &Db, now: i64) -> Result<Pruned, sqlx::Error> {
             .execute(db)
             .await?
             .rows_affected();
+    let (items, completions, deleted_rows) = prune_tombstones(db, now).await?;
     Ok(Pruned {
         reminders,
         pairing_codes,
         family_alerts,
-        ..Pruned::default()
+        items,
+        completions,
+        deleted_rows,
     })
+}
+
+/// TRACK-73 tombstone pruning, in one write transaction so a compact deleted record, the row
+/// deletion, and the horizon update commit or roll back together. Per user, the gate is the
+/// minimum device acknowledgement in `devices.ack_seq` (0 when the user has a device that has
+/// never presented a cursor, or no devices at all, which blocks every tombstone seq): only
+/// tombstones at or below that minimum and older than [`TOMBSTONE_RETENTION_MS`] are pruned.
+/// Pruned rows leave a compact record in `deleted_rows`, counted by the `items` and
+/// `completions` return values; records themselves expire after
+/// [`DELETED_SET_RETENTION_MS`] while the horizon in `sync_horizons` is kept forever.
+/// Statistics are untouched: tombstone rows contribute nothing to the ledger, live rows and
+/// the scored perfect-day record are never selected here.
+async fn prune_tombstones(db: &Db, now: i64) -> Result<(u64, u64, u64), sqlx::Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let user_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users ORDER BY id")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut pruned_items = 0u64;
+    let mut pruned_completions = 0u64;
+    let cutoff = now - TOMBSTONE_RETENTION_MS;
+    for user_id in user_ids {
+        let min_ack: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MIN(ack_seq), 0) FROM devices WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if min_ack == 0 {
+            continue;
+        }
+        let mut horizon = 0i64;
+        let dead_items: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT id, deleted_at, seq FROM items \
+             WHERE user_id = ? AND deleted_at IS NOT NULL AND seq <= ? AND deleted_at <= ?",
+        )
+        .bind(user_id)
+        .bind(min_ack)
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, deleted_at, seq) in &dead_items {
+            sqlx::query(
+                "INSERT INTO deleted_rows (user_id, kind, row_key, deleted_at, seq, pruned_at) \
+                 VALUES (?, 'item', ?, ?, ?, ?) \
+                 ON CONFLICT(user_id, kind, row_key) DO UPDATE SET \
+                   deleted_at = excluded.deleted_at, seq = excluded.seq, \
+                   pruned_at = excluded.pruned_at",
+            )
+            .bind(user_id)
+            .bind(deleted_item_key(id))
+            .bind(deleted_at)
+            .bind(seq)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            horizon = horizon.max(*seq);
+        }
+        if !dead_items.is_empty() {
+            sqlx::query(
+                "DELETE FROM items \
+                 WHERE user_id = ? AND deleted_at IS NOT NULL AND seq <= ? AND deleted_at <= ?",
+            )
+            .bind(user_id)
+            .bind(min_ack)
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+            pruned_items += dead_items.len() as u64;
+        }
+        let dead_completions: Vec<(String, String, i64, i64)> = sqlx::query_as(
+            "SELECT item_id, date, deleted_at, seq FROM completions \
+             WHERE user_id = ? AND deleted_at IS NOT NULL AND seq <= ? AND deleted_at <= ?",
+        )
+        .bind(user_id)
+        .bind(min_ack)
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (item_id, date, deleted_at, seq) in &dead_completions {
+            sqlx::query(
+                "INSERT INTO deleted_rows (user_id, kind, row_key, deleted_at, seq, pruned_at) \
+                 VALUES (?, 'completion', ?, ?, ?, ?) \
+                 ON CONFLICT(user_id, kind, row_key) DO UPDATE SET \
+                   deleted_at = excluded.deleted_at, seq = excluded.seq, \
+                   pruned_at = excluded.pruned_at",
+            )
+            .bind(user_id)
+            .bind(deleted_completion_key(item_id, date))
+            .bind(deleted_at)
+            .bind(seq)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            horizon = horizon.max(*seq);
+        }
+        if !dead_completions.is_empty() {
+            sqlx::query(
+                "DELETE FROM completions \
+                 WHERE user_id = ? AND deleted_at IS NOT NULL AND seq <= ? AND deleted_at <= ?",
+            )
+            .bind(user_id)
+            .bind(min_ack)
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+            pruned_completions += dead_completions.len() as u64;
+        }
+        if horizon > 0 {
+            sqlx::query(
+                "INSERT INTO sync_horizons (user_id, horizon_seq) VALUES (?, ?) \
+                 ON CONFLICT(user_id) DO UPDATE SET \
+                   horizon_seq = MAX(horizon_seq, excluded.horizon_seq)",
+            )
+            .bind(user_id)
+            .bind(horizon)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let deleted_rows = sqlx::query("DELETE FROM deleted_rows WHERE pruned_at < ?")
+        .bind(now - DELETED_SET_RETENTION_MS)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok((pruned_items, pruned_completions, deleted_rows))
 }
 
 /// Per-user reminder preferences. Unknown stored timezone falls back to neutral UTC.

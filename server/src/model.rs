@@ -171,5 +171,30 @@ pub struct SyncResponse {
     /// field; new clients revert the named rows and never retry them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<RefusedItem>,
+    /// TRACK-112: every date up to and including `scored_through` has been scored exactly once,
+    /// and `scored_perfect_days` are the ones that scored perfect. Sent with every response so
+    /// both sides score past days identically; a date at or before the watermark that is absent
+    /// from the list scored not perfect. Absent (no watermark) on a server that predates the
+    /// freeze, where the client keeps scoring live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scored_through: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scored_perfect_days: Vec<String>,
+    /// TRACK-73: true when this page is a forced full resync. The caller's cursor is below
+    /// the user's pruning horizon, so an incremental page would omit tombstones already
+    /// pruned on the server; the rows returned here are the whole retained snapshot instead.
+    /// Clients that understand the flag replace clean local rows absent from the snapshot
+    /// with it (dirty rows are kept and pushed, where the server refused-row guard applies).
+    /// Additive: old clients ignore it and keep merging by last-write-wins.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full_resync: bool,
+    /// TRACK-73: the highest seq pruned for this user, present once anything was pruned.
+    /// Additive and informational for old clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<i64>,
     pub server_time: i64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

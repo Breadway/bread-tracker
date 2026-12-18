@@ -3,7 +3,7 @@
 //! The default branch has applied 0001 (init) and 0003 (hygiene indexes). 0004 (PR31) ships
 //! with this tree but its table is reserved: the live pairing and signup admission is 0009's
 //! `public_auth_limits`. The set also carries 0002 (users, which rebuilds five tables), the
-//! additive forward repair 0005 and the later multi-user migrations through 0017. SQLx applies
+//! additive forward repair 0005 and the later multi-user migrations through 0019. SQLx applies
 //! any version it has not recorded, so the ledgers a deployment can be in are all upgraded by
 //! the same migration set; these tests build each ledger for real, fill it with data, upgrade
 //! it, and check what survived.
@@ -62,6 +62,8 @@ const SHA_0003: &str = "30ac24599e921d7a167a83c6df30d88b388258eb10bf3ac4625d5092
 const SHA_0002: &str = "f74d93be96b8fda33d2425e9baa9155aa485e71ccb6b556ba28dbeb0a8140e1409fbffa18b14d02ea00b1af8df73ff94";
 const SHA_0005: &str = "a54fae5719b8b335d52b072f5a82fe3eeed050e18e715e5f8143fd82b9b02c0359c31ae5555567a9a4aaff3cd1c008d3";
 const SHA_0004: &str = "229011bcf178a2afa3eb4277c56a4866e4cc51a292418b12ea336d0b1ae0975b17ae0a53abf71a4511abcb67ed7aa60e";
+const SHA_0018: &str = "d8e9fadc0a155cca812b5f2c3dd3bddc26d2047d642c9bbb78a2f308dc6ec1380f35c6edfe58c59941d9ef1476e08180";
+const SHA_0019: &str = "dbb1cef360cd20d463fb165d416242178efd1735bab9b242730d8942296b5e324d7576507a15e8dc8850215d07ae9e24";
 
 /// The 0004 file as PR31 publishes it, copied byte for byte so the combined tree can be tested
 /// before PR31 is integrated.
@@ -499,12 +501,14 @@ fn published_migration_files_keep_their_checksums() {
     assert_eq!(sum(3), SHA_0003);
     assert_eq!(sum(4), SHA_0004);
     assert_eq!(sum(5), SHA_0005);
+    assert_eq!(sum(18), SHA_0018);
+    assert_eq!(sum(19), SHA_0019);
     assert_eq!(checksum_of(SQL_0004), SHA_0004);
     // Versions are unique and strictly increasing; nothing collides with 0004.
     let versions: Vec<i64> = m.migrations.iter().map(|x| x.version).collect();
     assert_eq!(
         versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     );
 }
 
@@ -519,7 +523,9 @@ async fn upgrade_from_0001_only() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -564,7 +570,9 @@ async fn upgrade_from_0001_and_0003_restores_the_hygiene_indexes_0002_dropped() 
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -581,7 +589,9 @@ async fn upgrade_from_0001_0003_and_0004() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -602,7 +612,9 @@ async fn upgrade_from_0001_and_0004_without_0003() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -619,7 +631,9 @@ async fn upgrade_from_the_published_pr43_head_0001_and_0002() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -636,7 +650,9 @@ async fn upgrade_from_0001_0002_0003_in_that_order() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -688,7 +704,9 @@ async fn fresh_database_gets_the_whole_set_in_version_order() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     let names = index_names(&pool).await;
@@ -811,7 +829,7 @@ async fn reopening_after_close_retries_while_a_writer_holds_the_lock() {
         "a reopen racing a held write lock must retry SQLITE_BUSY, not fail the second start",
     );
     let expected = ledger(&pool).await;
-    assert_eq!(expected.len(), 17);
+    assert_eq!(expected.len(), 19);
     close_pool(pool).await;
 
     for round in 0..24 {
@@ -827,7 +845,7 @@ async fn reopening_after_close_retries_while_a_writer_holds_the_lock() {
 async fn a_database_that_already_ran_0004_is_adopted_by_the_integrated_migration_set() {
     // PR43 plus the separately published PR31 limiter: the ledger records 0001, 0003 and 0004.
     // Now that 0004 ships in this tree, the same start applies 0002, 0005 and every later
-    // version through 0017, keeping the recorded 0004 checksum and its table untouched.
+    // version through 0019, keeping the recorded 0004 checksum and its table untouched.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("adopts0004.db");
     deployed(&path, &[3], true).await;
@@ -836,7 +854,9 @@ async fn a_database_that_already_ran_0004_is_adopted_by_the_integrated_migration
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_eq!(
@@ -947,7 +967,9 @@ async fn a_failed_0002_rolls_back_completely_and_a_retry_succeeds() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -989,7 +1011,9 @@ async fn a_failed_0005_keeps_the_0002_result_and_a_retry_completes_the_repair() 
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -1080,10 +1104,10 @@ async fn a_database_already_upgraded_by_6f9986e_receives_0004_and_later_migratio
             .unwrap();
         let after = ledger(&pool).await;
         // Every recorded row is untouched (same versions and checksums); the integrated
-        // deployment adds every missing version through 0017.
+        // deployment adds every missing version through 0019.
         assert_eq!(
             after.iter().map(|r| r.0).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
             "{name}"
         );
         for row in &before {
@@ -1120,7 +1144,9 @@ async fn a_failed_0006_keeps_everything_before_it_and_a_retry_completes() {
         .unwrap();
     assert_ledger(
         &ledger(&pool).await,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ],
         true,
     );
     assert_upgraded_and_intact(&pool).await;
@@ -1229,7 +1255,7 @@ async fn already_published_upstream_0006_gets_0004_and_settings0007_with_values_
     let after = ledger(&pool).await;
     assert_eq!(
         after.iter().map(|r| r.0).collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     );
     for row in before {
         assert!(after.contains(&row));

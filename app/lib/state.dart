@@ -11,6 +11,7 @@ import 'package:drift/drift.dart' show Value;
 
 import 'data/api.dart';
 import 'data/database.dart';
+import 'data/family.dart';
 import 'data/store.dart';
 import 'data/sync.dart';
 import 'fx/fx.dart';
@@ -81,6 +82,50 @@ final itemsProvider = StreamProvider<List<ItemRow>>(
 );
 final completionsProvider = StreamProvider<List<CompletionRow>>(
   (ref) => ref.watch(dbProvider).watchCompletions(),
+);
+final scoredPerfectDaysProvider = StreamProvider<List<ScoredPerfectDayRow>>(
+  (ref) => ref.watch(dbProvider).watchScoredPerfectDays(),
+);
+final scoredThroughProvider = StreamProvider<String?>(
+  (ref) => ref.watch(dbProvider).watchScoredThrough(),
+);
+final familyLinksProvider = StreamProvider<List<FamilyLinkRow>>(
+  (ref) => ref.watch(dbProvider).watchFamilyLinks(),
+);
+final assignedItemsProvider = StreamProvider<List<AssignedItemRow>>(
+  (ref) => ref.watch(dbProvider).watchAssignedItems(),
+);
+final assignedCompletionsProvider = StreamProvider<List<AssignedCompletionRow>>(
+  (ref) => ref.watch(dbProvider).watchAssignedCompletions(),
+);
+
+/// Active parent-direction links: the children this parent may assign to. Drives whether
+/// the Children tab exists at all, so single users see no change.
+final linkedChildrenProvider = Provider<List<FamilyLinkRow>>((ref) {
+  final links = ref.watch(familyLinksProvider).value ?? const <FamilyLinkRow>[];
+  return [
+    for (final l in links)
+      if (l.direction == 'parent' && l.status == 'active') l,
+  ];
+});
+
+class FamilyMessageNotifier extends Notifier<String?> {
+  @override
+  String? build() => null;
+  void set(String? message) => state = message;
+}
+
+final familyMessageProvider = NotifierProvider<FamilyMessageNotifier, String?>(
+  FamilyMessageNotifier.new,
+);
+
+final familyServiceProvider = Provider<FamilyService>(
+  (ref) => FamilyService(
+    db: ref.watch(dbProvider),
+    store: ref.watch(storeProvider),
+    apiFactory: ref.watch(apiFactoryProvider),
+    onMessage: (m) => ref.read(familyMessageProvider.notifier).set(m),
+  ),
 );
 
 DateTime _todayLocal() {
@@ -172,13 +217,37 @@ List<RCompletion> toRCompletions(List<CompletionRow> rows) => [
     RCompletion(c.itemId, c.date, deleted: c.deletedAt != null),
 ];
 
+/// Local stats with the persisted scored record applied (TRACK-112): ended days settle from
+/// the scored set, today scores live.
+Stats statsFor(
+  List<ItemRow> items,
+  List<CompletionRow> comps,
+  DateTime today, {
+  String? scoredThrough,
+  Set<String> scoredPerfectDays = const {},
+}) => computeStats(
+  toRItems(items),
+  toRCompletions(comps),
+  today,
+  scoredThrough: scoredThrough,
+  scoredPerfectDays: scoredPerfectDays,
+);
+
 final statsProvider = Provider<Stats>((ref) {
   final items = ref.watch(itemsProvider).value ?? const <ItemRow>[];
   final comps = ref.watch(completionsProvider).value ?? const <CompletionRow>[];
-  return computeStats(
-    toRItems(items),
-    toRCompletions(comps),
+  final scoredPerfect = {
+    for (final r
+        in ref.watch(scoredPerfectDaysProvider).value ??
+            const <ScoredPerfectDayRow>[])
+      r.date,
+  };
+  return statsFor(
+    items,
+    comps,
     ref.watch(todayProvider),
+    scoredThrough: ref.watch(scoredThroughProvider).value,
+    scoredPerfectDays: scoredPerfect,
   );
 });
 
@@ -267,7 +336,65 @@ class AppController {
       ref.read(pairedStateRevisionProvider.notifier).refresh();
       unawaited(ref.read(pushProvider).register());
     }
+    if (status == SyncStatus.idle) {
+      // The account sync reached the server, so family state can refresh against the
+      // same token. Failures keep the cached family data and surface as a message.
+      unawaited(ref.read(familyServiceProvider).refresh());
+    }
   }
+
+  /// Refresh family links and assigned items now (also runs after a successful sync).
+  Future<void> refreshFamily() => ref.read(familyServiceProvider).refresh();
+
+  Future<String?> linkChildByCode(String code) =>
+      ref.read(familyServiceProvider).linkChildByCode(code);
+
+  Future<String?> unlinkFamilyLink(int linkId, int otherId) =>
+      ref.read(familyServiceProvider).unlink(linkId, otherId);
+
+  Future<String?> acceptFamilyLink(int linkId) =>
+      ref.read(familyServiceProvider).acceptLink(linkId);
+
+  Future<PairCode?> createFamilyCode() =>
+      ref.read(familyServiceProvider).createFamilyCode();
+
+  Future<String?> setChildPermission(int linkId, String level) =>
+      ref.read(familyServiceProvider).setChildPermission(linkId, level);
+
+  Future<String?> setChildNotify(int linkId, bool on) =>
+      ref.read(familyServiceProvider).setChildNotify(linkId, on);
+
+  /// Queue an assigned-item write locally; [FamilyService.refresh] sends it when online.
+  Future<void> saveAssignedItem({
+    String? id,
+    required int childId,
+    required bool creating,
+    required String kind,
+    required String name,
+    int weekdays = 127,
+    String? remindTime,
+    int? points,
+    String? dueDate,
+    bool active = true,
+    String? permissionOverride,
+  }) => ref
+      .read(familyServiceProvider)
+      .saveAssigned(
+        childId: childId,
+        id: id,
+        creating: creating,
+        kind: kind,
+        name: name,
+        weekdays: weekdays,
+        remindTime: remindTime,
+        points: points ?? const {'chore': 10, 'habit': 15, 'todo': 20}[kind]!,
+        dueDate: dueDate,
+        active: active,
+        permissionOverride: permissionOverride,
+      );
+
+  Future<void> deleteAssignedItem(int childId, String id) =>
+      ref.read(familyServiceProvider).deleteAssigned(childId, id);
 
   /// True when the rows already on this phone could belong to another account than the one
   /// about to be joined, so joining may delete them and the user must be asked first. That is
@@ -825,7 +952,20 @@ class AppController {
     final dayStr = existingTodo?.date ?? fmtDay(date);
     final already = comps.any((c) => c.itemId == item.id && c.date == dayStr);
     final today = ref.read(todayProvider);
-    final before = computeStats(toRItems(items), toRCompletions(comps), today);
+    final scoredThrough = ref.read(scoredThroughProvider).value;
+    final scoredPerfect = {
+      for (final r
+          in ref.read(scoredPerfectDaysProvider).value ??
+              const <ScoredPerfectDayRow>[])
+        r.date,
+    };
+    final before = statsFor(
+      items,
+      comps,
+      today,
+      scoredThrough: scoredThrough,
+      scoredPerfectDays: scoredPerfect,
+    );
 
     await _db.setCompletion(item.id, dayStr, !already, nowMs());
     scheduleSync();
@@ -835,10 +975,13 @@ class AppController {
       sfx.buzz();
       return;
     }
-    final after = computeStats(toRItems(items), [
-      ...toRCompletions(comps),
-      RCompletion(item.id, dayStr),
-    ], today);
+    final after = computeStats(
+      toRItems(items),
+      [...toRCompletions(comps), RCompletion(item.id, dayStr)],
+      today,
+      scoredThrough: scoredThrough,
+      scoredPerfectDays: scoredPerfect,
+    );
     _reward(item, dayStr, before, after, at);
   }
 
@@ -907,6 +1050,9 @@ class AppController {
     String? dueDate,
     bool active = true,
   }) async {
+    // TRACK-112: freeze ended days under the definitions stored now, before this edit (or
+    // creation, harmlessly) changes them, so it cannot rescore a day that already ended.
+    await _db.freezeEndedPerfectDays(ref.read(todayProvider));
     final companion = ItemsCompanion(
       id: Value(id ?? const Uuid().v4()),
       kind: Value(kind),
@@ -937,6 +1083,8 @@ class AppController {
   }
 
   Future<void> deleteItem(String id) async {
+    // TRACK-112: freeze ended days before the delete lands, so it cannot revoke a bonus.
+    await _db.freezeEndedPerfectDays(ref.read(todayProvider));
     await _db.softDeleteItem(id, nowMs());
     scheduleSync();
   }

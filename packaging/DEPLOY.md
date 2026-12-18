@@ -36,9 +36,10 @@ This stack adds migrations `0002_users.sql`, `0004_pair_rate_limits.sql`,
 `0007_user_settings.sql`, `0008_invites.sql`, `0009_public_auth_limits.sql`,
 `0010_user_disabled.sql`, `0011_authenticated_rate_limits.sql`,
 `0012_install_provenance.sql`, `0013_item_created_on.sql`,
-`0014_stats_ledger.sql`, `0015_family.sql`, `0016_family_codes.sql` and
-`0017_family_alerts.sql`. They are applied automatically at server start, each in its own
-transaction. The embedded set is `1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17`. 0004's
+`0014_stats_ledger.sql`, `0015_family.sql`, `0016_family_codes.sql`,
+`0017_family_alerts.sql` and `0018_scored_perfect_days.sql`. They are applied automatically at
+server start, each in its own transaction. The embedded set is
+`1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18`. 0004's
 `pair_rate_limits` table stays reserved and has no writer: the live pairing and signup
 admission is 0009's `public_auth_limits`. A database that already recorded 0004 is adopted
 by the same start, keeping its checksum and table. 0002 adds a `users` table, gives all existing data to the first user (the admin) and
@@ -56,8 +57,11 @@ exact. 0015 adds `family_links` plus nullable `items.created_by` and
 override, so no current behavior changes. 0016 adds `family_codes` and the per-code attempt
 budget; it creates no links and grants nothing. 0017 adds the durable `family_alerts` queue for
 optional parent completion alerts; it is empty on upgrade and sends nothing until a parent turns
-`notify_on_complete` on for an active link. Phones keep working without an app update: the sync
-generation fields are additive, and a request without them keeps the old behaviour.
+`notify_on_complete` on for an active link. 0018 adds the persisted scored perfect-day record;
+at the first start after upgrading, each account is seeded from what the existing rules compute
+over its retained history, so no score changes on upgrade, and from then on a scored day cannot
+be rescored by later edits or deletes. Phones keep working without an app update: the sync
+generation and scored fields are additive, and a request without them keeps the old behaviour.
 
 **This source branch is not a deployment approval.** Routes, reminder settings and scheduler
 are per-user here, but the upstream candidates and the rest of the multi-user stack still need
@@ -457,6 +461,16 @@ docker exec bread-tracker bread-tracker-server family revoke <id>     # revoke e
 Without `--user`, `pair` makes a code for the admin. Users add their own second device from the app (Settings), which calls `POST /pair-code`; you do not need to be involved. `user remove` cannot be undone, so take a backup first if in doubt; it refuses to remove an admin. `user disable` stops an account without deleting anything. `family list` and `family revoke` take only the documented arguments; a missing, non-numeric or extra argument is an error. A family link is normally created and accepted in the app: the child issues a code with `POST /family/code`, the parent redeems it with `POST /family/links`, and only the child can accept it. `family revoke` is the owner-side override for a link that must end at once; either party can also unlink from the app.
 
 Send an invite code and the server address to the new person through a private channel, then give them `docs/ONBOARDING.md`: it covers installing the APK, joining with the invite, adding a second device, and what you as the server owner can see.
+
+## Family links
+
+Family links need no extra configuration, keys or services, and there is no server-wide switch to turn them off: the routes are authenticated like everything else and grant nothing without a child-accepted link. Operationally, the pieces to know are these:
+
+- A link starts with a child-issued code (`POST /family/code`, hashed at rest, single use, 15 minute expiry, rate limited per code and per source) and becomes active only when the child accepts. Pending and revoked links grant no access at all, and a child id with no active link answers 404 rather than 403.
+- Parents assign through the dedicated `/family/children` routes, never through their own `/sync`. Their reads return only items they created for that child, with completions and assigned-item XP; never the child's own items, settings, devices, tokens or full statistics.
+- `family list` and `family revoke ID` (above) are the owner override. Revoking ends the parent's access in the same transaction; items the parent assigned stay on the child's list as the child's own, with provenance cleared. Either party can also unlink from the app.
+- Completion alerts are off unless the parent enables them per link. Alert payloads are built from assigned item names only and go only to the parent's own devices.
+- Backups treated as sensitive anyway should stay that way: the replica holds every user's items, completions, settings, device push tokens, link roster and hashed codes. As with all other data, you as the server owner can read and export everything stored, linked families included; a family link changes nothing about owner access. If a parent account is disabled, its writes and alerts stop with every other authenticated route, and nothing is deleted.
 
 ## Limits
 

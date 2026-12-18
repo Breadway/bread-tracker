@@ -110,25 +110,54 @@ Future<void> showItemEditor(
   );
 }
 
+/// Reuses the item editor for a parent-assigned item (TRACK-59): writes go to the parent
+/// routes through the family queue, with a fixed target child and a permission selector.
+Future<void> showAssignedItemEditor(
+  BuildContext context,
+  WidgetRef ref, {
+  required int childId,
+  AssignedItemRow? item,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: palOf(context).surface,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+    ),
+    builder: (_) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: _ItemEditor(assignedItem: item, targetChildId: childId),
+    ),
+  );
+}
+
 class _ItemEditor extends ConsumerStatefulWidget {
-  const _ItemEditor({this.item});
+  const _ItemEditor({this.item, this.assignedItem, this.targetChildId});
   final ItemRow? item;
+  final AssignedItemRow? assignedItem;
+  final int? targetChildId;
   @override
   ConsumerState<_ItemEditor> createState() => _ItemEditorState();
 }
 
 class _ItemEditorState extends ConsumerState<_ItemEditor> {
+  bool get _assigned => widget.targetChildId != null;
   late final TextEditingController _name = TextEditingController(
-    text: widget.item?.name ?? '',
+    text: widget.assignedItem?.name ?? widget.item?.name ?? '',
   );
   late final TextEditingController _points = TextEditingController(
-    text: '${widget.item?.points ?? 10}',
+    text: '${widget.assignedItem?.points ?? widget.item?.points ?? 10}',
   );
-  late String _kind = widget.item?.kind ?? 'chore';
-  late int _mask = widget.item?.weekdays ?? 127;
-  late String? _time = widget.item?.remindTime;
-  late String? _due = widget.item?.dueDate;
-  late bool _active = widget.item?.active ?? true;
+  late String _kind = widget.assignedItem?.kind ?? widget.item?.kind ?? 'chore';
+  late int _mask =
+      widget.assignedItem?.weekdays ?? widget.item?.weekdays ?? 127;
+  late String? _time =
+      widget.assignedItem?.remindTime ?? widget.item?.remindTime;
+  late String? _due = widget.assignedItem?.dueDate ?? widget.item?.dueDate;
+  late bool _active =
+      widget.assignedItem?.active ?? widget.item?.active ?? true;
+  late String? _override = widget.assignedItem?.permissionOverride;
   String? _error;
 
   static const _defaults = {'chore': 10, 'habit': 15, 'todo': 20};
@@ -149,26 +178,44 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
     if (points == null || points < 0 || points > 1000) {
       return setState(() => _error = 'XP must be a number from 0 to 1000.');
     }
-    await ref
-        .read(controllerProvider)
-        .saveItem(
-          id: widget.item?.id,
-          creating: widget.item == null,
-          kind: _kind,
-          name: name,
-          weekdays: _kind == 'todo' ? 0 : _mask,
-          remindTime: _time,
-          points: points,
-          dueDate: _kind == 'todo' ? _due : null,
-          active: _active,
-        );
+    if (_assigned) {
+      await ref
+          .read(controllerProvider)
+          .saveAssignedItem(
+            childId: widget.targetChildId!,
+            id: widget.assignedItem?.id,
+            creating: widget.assignedItem == null,
+            kind: _kind,
+            name: name,
+            weekdays: _kind == 'todo' ? 0 : _mask,
+            remindTime: _time,
+            points: points,
+            dueDate: _kind == 'todo' ? _due : null,
+            active: _active,
+            permissionOverride: _override,
+          );
+    } else {
+      await ref
+          .read(controllerProvider)
+          .saveItem(
+            id: widget.item?.id,
+            creating: widget.item == null,
+            kind: _kind,
+            name: name,
+            weekdays: _kind == 'todo' ? 0 : _mask,
+            remindTime: _time,
+            points: points,
+            dueDate: _kind == 'todo' ? _due : null,
+            active: _active,
+          );
+    }
     if (mounted) Navigator.pop(context);
   }
 
   @override
   Widget build(BuildContext context) {
     final p = palOf(context);
-    final editing = widget.item != null;
+    final editing = widget.item != null || widget.assignedItem != null;
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -177,7 +224,9 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              editing ? 'Edit item' : 'New item',
+              _assigned
+                  ? (editing ? 'Edit assigned item' : 'New assigned item')
+                  : (editing ? 'Edit item' : 'New item'),
               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 16),
@@ -287,6 +336,31 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
               keyboardType: TextInputType.number,
               decoration: const InputDecoration(labelText: 'XP when done'),
             ),
+            if (_assigned) ...[
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String?>(
+                initialValue: _override,
+                decoration: const InputDecoration(
+                  labelText: 'What can they do with this item?',
+                ),
+                items: const [
+                  DropdownMenuItem(
+                    value: null,
+                    child: Text('Use the link setting'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'complete_only',
+                    child: Text('Complete only'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'complete_and_reschedule',
+                    child: Text('Complete and reschedule'),
+                  ),
+                  DropdownMenuItem(value: 'full', child: Text('Full control')),
+                ],
+                onChanged: (v) => setState(() => _override = v),
+              ),
+            ],
             if (editing)
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -306,9 +380,18 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
                   TextButton(
                     onPressed: () async {
                       final nav = Navigator.of(context);
-                      await ref
-                          .read(controllerProvider)
-                          .deleteItem(widget.item!.id);
+                      if (_assigned) {
+                        await ref
+                            .read(controllerProvider)
+                            .deleteAssignedItem(
+                              widget.targetChildId!,
+                              widget.assignedItem!.id,
+                            );
+                      } else {
+                        await ref
+                            .read(controllerProvider)
+                            .deleteItem(widget.item!.id);
+                      }
                       nav.pop();
                     },
                     child: Text('Delete', style: TextStyle(color: p.pink)),

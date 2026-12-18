@@ -11,6 +11,7 @@ import 'package:drift/drift.dart' show Value;
 
 import 'data/api.dart';
 import 'data/database.dart';
+import 'data/family.dart';
 import 'data/store.dart';
 import 'data/sync.dart';
 import 'fx/fx.dart';
@@ -81,6 +82,44 @@ final itemsProvider = StreamProvider<List<ItemRow>>(
 );
 final completionsProvider = StreamProvider<List<CompletionRow>>(
   (ref) => ref.watch(dbProvider).watchCompletions(),
+);
+final familyLinksProvider = StreamProvider<List<FamilyLinkRow>>(
+  (ref) => ref.watch(dbProvider).watchFamilyLinks(),
+);
+final assignedItemsProvider = StreamProvider<List<AssignedItemRow>>(
+  (ref) => ref.watch(dbProvider).watchAssignedItems(),
+);
+final assignedCompletionsProvider = StreamProvider<List<AssignedCompletionRow>>(
+  (ref) => ref.watch(dbProvider).watchAssignedCompletions(),
+);
+
+/// Active parent-direction links: the children this parent may assign to. Drives whether
+/// the Children tab exists at all, so single users see no change.
+final linkedChildrenProvider = Provider<List<FamilyLinkRow>>((ref) {
+  final links = ref.watch(familyLinksProvider).value ?? const <FamilyLinkRow>[];
+  return [
+    for (final l in links)
+      if (l.direction == 'parent' && l.status == 'active') l,
+  ];
+});
+
+class FamilyMessageNotifier extends Notifier<String?> {
+  @override
+  String? build() => null;
+  void set(String? message) => state = message;
+}
+
+final familyMessageProvider = NotifierProvider<FamilyMessageNotifier, String?>(
+  FamilyMessageNotifier.new,
+);
+
+final familyServiceProvider = Provider<FamilyService>(
+  (ref) => FamilyService(
+    db: ref.watch(dbProvider),
+    store: ref.watch(storeProvider),
+    apiFactory: ref.watch(apiFactoryProvider),
+    onMessage: (m) => ref.read(familyMessageProvider.notifier).set(m),
+  ),
 );
 
 DateTime _todayLocal() {
@@ -248,7 +287,59 @@ class AppController {
       ref.read(pairedStateRevisionProvider.notifier).refresh();
       unawaited(ref.read(pushProvider).register());
     }
+    if (status == SyncStatus.idle) {
+      // The account sync reached the server, so family state can refresh against the
+      // same token. Failures keep the cached family data and surface as a message.
+      unawaited(ref.read(familyServiceProvider).refresh());
+    }
   }
+
+  /// Refresh family links and assigned items now (also runs after a successful sync).
+  Future<void> refreshFamily() => ref.read(familyServiceProvider).refresh();
+
+  Future<String?> linkChildByCode(String code) =>
+      ref.read(familyServiceProvider).linkChildByCode(code);
+
+  Future<String?> unlinkFamilyLink(int linkId, int otherId) =>
+      ref.read(familyServiceProvider).unlink(linkId, otherId);
+
+  Future<String?> setChildPermission(int linkId, String level) =>
+      ref.read(familyServiceProvider).setChildPermission(linkId, level);
+
+  Future<String?> setChildNotify(int linkId, bool on) =>
+      ref.read(familyServiceProvider).setChildNotify(linkId, on);
+
+  /// Queue an assigned-item write locally; [FamilyService.refresh] sends it when online.
+  Future<void> saveAssignedItem({
+    String? id,
+    required int childId,
+    required bool creating,
+    required String kind,
+    required String name,
+    int weekdays = 127,
+    String? remindTime,
+    int? points,
+    String? dueDate,
+    bool active = true,
+    String? permissionOverride,
+  }) => ref
+      .read(familyServiceProvider)
+      .saveAssigned(
+        childId: childId,
+        id: id,
+        creating: creating,
+        kind: kind,
+        name: name,
+        weekdays: weekdays,
+        remindTime: remindTime,
+        points: points ?? const {'chore': 10, 'habit': 15, 'todo': 20}[kind]!,
+        dueDate: dueDate,
+        active: active,
+        permissionOverride: permissionOverride,
+      );
+
+  Future<void> deleteAssignedItem(int childId, String id) =>
+      ref.read(familyServiceProvider).deleteAssigned(childId, id);
 
   /// True when the rows already on this phone could belong to another account than the one
   /// about to be joined, so joining may delete them and the user must be asked first. That is

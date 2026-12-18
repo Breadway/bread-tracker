@@ -20,6 +20,14 @@ class Items extends Table {
   /// `YYYY-MM-DD` local creation date, immutable once recorded. Null means the item predates
   /// TRACK-65 (no lower bound for perfect-day scheduling) or came from an old server.
   TextColumn get createdOn => text().nullable()();
+
+  /// Server-set creator provenance (TRACK-60): who created this item. Equal to the owner for
+  /// the user's own items; a different id means a parent assigned it. Null from old servers.
+  IntColumn get createdBy => integer().nullable()();
+
+  /// The permission this user effectively has for the item, as the server computed it
+  /// (TRACK-60). Null for own items and when no parent link is active.
+  TextColumn get effectivePermission => text().nullable()();
   IntColumn get seq => integer().withDefault(const Constant(0))();
   BoolColumn get dirty => boolean().withDefault(const Constant(false))();
 
@@ -105,7 +113,7 @@ class AppDb extends _$AppDb {
   AppDb([QueryExecutor? e]) : super(e ?? driftDatabase(name: 'tracker'));
 
   @override
-  int get schemaVersion => 3;
+  int get schemaVersion => 4;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -122,6 +130,12 @@ class AppDb extends _$AppDb {
         await m.createTable(assignedItems);
         await m.createTable(assignedCompletions);
         await m.createTable(familyLinks);
+      }
+      // 3 -> 4: TRACK-60 stores item provenance from the server so assigned items can be
+      // labelled and their editors restricted. Existing rows stay null (own items).
+      if (from < 4) {
+        await m.addColumn(items, items.createdBy);
+        await m.addColumn(items, items.effectivePermission);
       }
     },
   );

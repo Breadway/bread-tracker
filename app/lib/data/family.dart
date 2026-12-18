@@ -274,6 +274,44 @@ class FamilyService {
     }
   }
 
+  /// Accept a pending link where this account is the child (TRACK-60).
+  Future<String?> acceptLink(int linkId) async {
+    final generation = store.authGeneration;
+    final api = await _api(generation);
+    if (api == null) return 'Pair this phone with the server first.';
+    try {
+      await api.acceptFamilyLink(linkId);
+      await refresh();
+      return null;
+    } on AuthLost catch (e) {
+      return e.toString();
+    } on ApiException catch (e) {
+      return e.statusCode == 404
+          ? 'That link is no longer pending. Ask them to send a new code.'
+          : e.message;
+    }
+  }
+
+  /// A single-use family code for this account as a child (TRACK-60). Null on failure,
+  /// with the reason sent to [onMessage].
+  Future<PairCode?> createFamilyCode() async {
+    final generation = store.authGeneration;
+    final api = await _api(generation);
+    if (api == null) {
+      onMessage('Pair this phone with the server first.');
+      return null;
+    }
+    try {
+      return await api.createFamilyCode();
+    } on AuthLost catch (e) {
+      onMessage(e.toString());
+      return null;
+    } on ApiException catch (e) {
+      onMessage(e.message);
+      return null;
+    }
+  }
+
   Future<String?> setChildPermission(int linkId, String level) =>
       _updateLink(linkId, {'default_permission': level});
 

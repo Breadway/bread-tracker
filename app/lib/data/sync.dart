@@ -575,6 +575,15 @@ class SyncEngine {
     createdOn: j['created_on'] == null
         ? const Value.absent()
         : Value(j['created_on'] as String),
+    // TRACK-60 provenance: a server that sends created_by also settles effective_permission
+    // (absent there means no active parent link, so any stored restriction clears, which is
+    // how a revoked link frees the item). An old server sends neither and both are preserved.
+    createdBy: j.containsKey('created_by')
+        ? Value((j['created_by'] as num?)?.toInt())
+        : const Value.absent(),
+    effectivePermission: j.containsKey('created_by')
+        ? Value(j['effective_permission'] as String?)
+        : const Value.absent(),
     seq: Value(j['seq'] ?? 0),
     dirty: const Value(false),
   );

@@ -820,6 +820,13 @@ async fn clear_provenance(
     child_id: i64,
     parent_id: i64,
 ) -> Result<(), sqlx::Error> {
+    // The child's pull is cursor-based on seq, so clearing provenance in place would be
+    // invisible to an incremental pull: the row keeps its old seq and is never resent, and
+    // the child keeps the stale parent provenance (and its restrictions) forever. Bump the
+    // affected rows past every current cursor first, while created_by still names the
+    // parent, exactly like a permission change does (bump_creator_items_seq). updated_at is
+    // deliberately untouched: owning the item as your own is not an edit the child made.
+    bump_creator_items_seq(tx, child_id, parent_id).await?;
     sqlx::query(
         "UPDATE items SET created_by = ?, permission_override = NULL
          WHERE user_id = ? AND created_by = ?",

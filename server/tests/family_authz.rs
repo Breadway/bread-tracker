@@ -1433,3 +1433,71 @@ async fn inactive_link_filters_are_load_bearing_for_pull_and_enforcement() {
     );
     assert_eq!(stored_item(&h, child_id, P1).await.name, "Kid's bins");
 }
+
+/// TRACK-60 rework (review probe): revoking a link clears provenance on the server, and
+/// that change must reach a child whose pull cursor already passed the item. Clearing
+/// `created_by` without bumping `seq` made the row invisible to an incremental pull: the
+/// child kept the parent provenance and its restrictions indefinitely, because pull is
+/// seq-cursor based and old-cursor clients never see the row again.
+#[tokio::test]
+async fn revoke_is_visible_to_an_incremental_pull_since_the_pre_revoke_cursor() {
+    let h = harness().await;
+    let (child_id, child) = user_with_token(&h, "Kid").await;
+    let (parent_id, parent) = user_with_token(&h, "Parent").await;
+    let (link, _, _) = active_link(&h, &child, &parent).await;
+    let (status, body) =
+        create_item(&h, &parent, child_id, create_body(P1, "chore", "Bins", 10)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The child catches up and records its cursor past the assigned item.
+    let (status, body) = sync_batch(
+        &h,
+        &child,
+        json!({"since": 0, "items": [], "completions": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["created_by"], parent_id);
+    assert_eq!(body["items"][0]["effective_permission"], "complete_only");
+    let seq_before = body["items"][0]["seq"].as_i64().unwrap();
+    let cursor = body["cursor"].as_i64().unwrap();
+    assert!(cursor >= seq_before);
+
+    assert_eq!(unlink(&h, &parent, link).await, StatusCode::OK);
+
+    // An incremental pull from before the revoke must resend the item, cleared, at a
+    // fresh seq, with no effective permission projected any more.
+    let (status, body) = sync_batch(
+        &h,
+        &child,
+        json!({"since": cursor, "items": [], "completions": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "revoke must be visible incrementally: {body}"
+    );
+    assert_eq!(items[0]["id"], P1);
+    assert_eq!(items[0]["created_by"], child_id);
+    assert!(
+        items[0].get("effective_permission").is_none(),
+        "no permission may be projected after revoke: {items:?}"
+    );
+    assert!(items[0]["seq"].as_i64().unwrap() > seq_before);
+
+    // And the item behaves as the child's own from here on.
+    let stored = stored_item(&h, child_id, P1).await;
+    let (status, body) = sync_batch(
+        &h,
+        &child,
+        json!({"items": [edit(&stored, json!({"name": "Kid's bins"}))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("refused").is_none(), "{body}");
+    assert_eq!(stored_item(&h, child_id, P1).await.name, "Kid's bins");
+}

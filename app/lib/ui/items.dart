@@ -23,6 +23,9 @@ class ItemsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final p = palOf(context);
     final items = ref.watch(itemsProvider).value ?? const <ItemRow>[];
+    final links =
+        ref.watch(familyLinksProvider).value ?? const <FamilyLinkRow>[];
+    final ownId = ref.watch(storeProvider).account?.userId;
     Widget group(String title, String kind) {
       final list = items.where((i) => i.kind == kind).toList();
       return Column(
@@ -48,6 +51,13 @@ class ItemsScreen extends ConsumerWidget {
                             ),
                             Text(
                               [
+                                if (assignedByLabel(
+                                      links,
+                                      i.createdBy,
+                                      ownId,
+                                    ) !=
+                                    null)
+                                  assignedByLabel(links, i.createdBy, ownId),
                                 if (kind != 'todo') weekdaysLabel(i.weekdays),
                                 if (i.remindTime != null)
                                   'reminder ${fmtTime(i.remindTime!)}',
@@ -216,6 +226,12 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
   Widget build(BuildContext context) {
     final p = palOf(context);
     final editing = widget.item != null || widget.assignedItem != null;
+    // TRACK-60: on the child's own list, a parent-assigned item's effective permission
+    // (server-computed) gates the editor. The server stays the authority and refuses
+    // anything still forced through; the disabled controls are the local mirror.
+    final childEff = _assigned ? null : widget.item?.effectivePermission;
+    final canEditAll = childEff == null || childEff == 'full';
+    final canReschedule = canEditAll || childEff == 'complete_and_reschedule';
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -230,8 +246,27 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 16),
+            if (childEff == 'complete_only')
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(
+                  'Your parent set this item to complete only. You can tick it, '
+                  'but not change it here.',
+                  style: TextStyle(color: p.dim),
+                ),
+              ),
+            if (childEff == 'complete_and_reschedule')
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(
+                  'Your parent set this item to complete and reschedule. You can '
+                  'change its days, due date, reminder time and active state.',
+                  style: TextStyle(color: p.dim),
+                ),
+              ),
             TextField(
               controller: _name,
+              enabled: canEditAll,
               decoration: const InputDecoration(labelText: 'Name'),
               textCapitalization: TextCapitalization.sentences,
             ),
@@ -262,32 +297,42 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
                     FilterChip(
                       label: Text(dayShort[i]),
                       selected: _mask & (1 << i) != 0,
-                      onSelected: (on) => setState(
-                        () => _mask = on ? _mask | (1 << i) : _mask & ~(1 << i),
-                      ),
+                      onSelected: canReschedule
+                          ? (on) => setState(
+                              () => _mask = on
+                                  ? _mask | (1 << i)
+                                  : _mask & ~(1 << i),
+                            )
+                          : null,
                     ),
                 ],
               ),
             ] else ...[
               const SizedBox(height: 16),
               OutlinedButton.icon(
-                onPressed: () async {
-                  final d = await showDatePicker(
-                    context: context,
-                    initialDate: _due == null
-                        ? DateTime.now()
-                        : parseDay(_due!),
-                    firstDate: DateTime.now().subtract(
-                      const Duration(days: 365),
-                    ),
-                    lastDate: DateTime.now().add(const Duration(days: 730)),
-                  );
-                  if (d != null) {
-                    setState(
-                      () => _due = fmtDay(DateTime.utc(d.year, d.month, d.day)),
-                    );
-                  }
-                },
+                onPressed: canReschedule
+                    ? () async {
+                        final d = await showDatePicker(
+                          context: context,
+                          initialDate: _due == null
+                              ? DateTime.now()
+                              : parseDay(_due!),
+                          firstDate: DateTime.now().subtract(
+                            const Duration(days: 365),
+                          ),
+                          lastDate: DateTime.now().add(
+                            const Duration(days: 730),
+                          ),
+                        );
+                        if (d != null) {
+                          setState(
+                            () => _due = fmtDay(
+                              DateTime.utc(d.year, d.month, d.day),
+                            ),
+                          );
+                        }
+                      }
+                    : null,
                 icon: const Icon(Icons.event),
                 label: Text(_due == null ? 'Set due date' : 'Due $_due'),
               ),
@@ -303,29 +348,33 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
                   ),
                 ),
                 TextButton(
-                  onPressed: () async {
-                    final init = _time == null
-                        ? const TimeOfDay(hour: 17, minute: 0)
-                        : TimeOfDay(
-                            hour: int.parse(_time!.split(':')[0]),
-                            minute: int.parse(_time!.split(':')[1]),
+                  onPressed: canReschedule
+                      ? () async {
+                          final init = _time == null
+                              ? const TimeOfDay(hour: 17, minute: 0)
+                              : TimeOfDay(
+                                  hour: int.parse(_time!.split(':')[0]),
+                                  minute: int.parse(_time!.split(':')[1]),
+                                );
+                          final t = await showTimePicker(
+                            context: context,
+                            initialTime: init,
                           );
-                    final t = await showTimePicker(
-                      context: context,
-                      initialTime: init,
-                    );
-                    if (t != null) {
-                      setState(
-                        () => _time =
-                            '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}',
-                      );
-                    }
-                  },
+                          if (t != null) {
+                            setState(
+                              () => _time =
+                                  '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}',
+                            );
+                          }
+                        }
+                      : null,
                   child: Text(_time == null ? 'Set time' : 'Change'),
                 ),
                 if (_time != null)
                   TextButton(
-                    onPressed: () => setState(() => _time = null),
+                    onPressed: canReschedule
+                        ? () => setState(() => _time = null)
+                        : null,
                     child: const Text('Clear'),
                   ),
               ],
@@ -333,6 +382,7 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
             const SizedBox(height: 8),
             TextField(
               controller: _points,
+              enabled: canEditAll,
               keyboardType: TextInputType.number,
               decoration: const InputDecoration(labelText: 'XP when done'),
             ),
@@ -366,7 +416,9 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Active'),
                 value: _active,
-                onChanged: (v) => setState(() => _active = v),
+                onChanged: canReschedule
+                    ? (v) => setState(() => _active = v)
+                    : null,
               ),
             if (_error != null)
               Padding(
@@ -376,7 +428,7 @@ class _ItemEditorState extends ConsumerState<_ItemEditor> {
             const SizedBox(height: 16),
             Row(
               children: [
-                if (editing)
+                if (editing && (_assigned || canEditAll))
                   TextButton(
                     onPressed: () async {
                       final nav = Navigator.of(context);

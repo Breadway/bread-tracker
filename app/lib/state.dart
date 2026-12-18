@@ -303,6 +303,12 @@ class AppController {
   Future<String?> unlinkFamilyLink(int linkId, int otherId) =>
       ref.read(familyServiceProvider).unlink(linkId, otherId);
 
+  Future<String?> acceptFamilyLink(int linkId) =>
+      ref.read(familyServiceProvider).acceptLink(linkId);
+
+  Future<PairCode?> createFamilyCode() =>
+      ref.read(familyServiceProvider).createFamilyCode();
+
   Future<String?> setChildPermission(int linkId, String level) =>
       ref.read(familyServiceProvider).setChildPermission(linkId, level);
 

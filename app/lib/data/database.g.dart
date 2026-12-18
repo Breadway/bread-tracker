@@ -134,6 +134,28 @@ class $ItemsTable extends Items with TableInfo<$ItemsTable, ItemRow> {
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _createdByMeta = const VerificationMeta(
+    'createdBy',
+  );
+  @override
+  late final GeneratedColumn<int> createdBy = GeneratedColumn<int>(
+    'created_by',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _effectivePermissionMeta =
+      const VerificationMeta('effectivePermission');
+  @override
+  late final GeneratedColumn<String> effectivePermission =
+      GeneratedColumn<String>(
+        'effective_permission',
+        aliasedName,
+        true,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+      );
   static const VerificationMeta _seqMeta = const VerificationMeta('seq');
   @override
   late final GeneratedColumn<int> seq = GeneratedColumn<int>(
@@ -171,6 +193,8 @@ class $ItemsTable extends Items with TableInfo<$ItemsTable, ItemRow> {
     updatedAt,
     deletedAt,
     createdOn,
+    createdBy,
+    effectivePermission,
     seq,
     dirty,
   ];
@@ -265,6 +289,21 @@ class $ItemsTable extends Items with TableInfo<$ItemsTable, ItemRow> {
         createdOn.isAcceptableOrUnknown(data['created_on']!, _createdOnMeta),
       );
     }
+    if (data.containsKey('created_by')) {
+      context.handle(
+        _createdByMeta,
+        createdBy.isAcceptableOrUnknown(data['created_by']!, _createdByMeta),
+      );
+    }
+    if (data.containsKey('effective_permission')) {
+      context.handle(
+        _effectivePermissionMeta,
+        effectivePermission.isAcceptableOrUnknown(
+          data['effective_permission']!,
+          _effectivePermissionMeta,
+        ),
+      );
+    }
     if (data.containsKey('seq')) {
       context.handle(
         _seqMeta,
@@ -334,6 +373,14 @@ class $ItemsTable extends Items with TableInfo<$ItemsTable, ItemRow> {
         DriftSqlType.string,
         data['${effectivePrefix}created_on'],
       ),
+      createdBy: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}created_by'],
+      ),
+      effectivePermission: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}effective_permission'],
+      ),
       seq: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}seq'],
@@ -367,6 +414,14 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
   /// `YYYY-MM-DD` local creation date, immutable once recorded. Null means the item predates
   /// TRACK-65 (no lower bound for perfect-day scheduling) or came from an old server.
   final String? createdOn;
+
+  /// Server-set creator provenance (TRACK-60): who created this item. Equal to the owner for
+  /// the user's own items; a different id means a parent assigned it. Null from old servers.
+  final int? createdBy;
+
+  /// The permission this user effectively has for the item, as the server computed it
+  /// (TRACK-60). Null for own items and when no parent link is active.
+  final String? effectivePermission;
   final int seq;
   final bool dirty;
   const ItemRow({
@@ -382,6 +437,8 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
     required this.updatedAt,
     this.deletedAt,
     this.createdOn,
+    this.createdBy,
+    this.effectivePermission,
     required this.seq,
     required this.dirty,
   });
@@ -407,6 +464,12 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
     }
     if (!nullToAbsent || createdOn != null) {
       map['created_on'] = Variable<String>(createdOn);
+    }
+    if (!nullToAbsent || createdBy != null) {
+      map['created_by'] = Variable<int>(createdBy);
+    }
+    if (!nullToAbsent || effectivePermission != null) {
+      map['effective_permission'] = Variable<String>(effectivePermission);
     }
     map['seq'] = Variable<int>(seq);
     map['dirty'] = Variable<bool>(dirty);
@@ -435,6 +498,12 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
       createdOn: createdOn == null && nullToAbsent
           ? const Value.absent()
           : Value(createdOn),
+      createdBy: createdBy == null && nullToAbsent
+          ? const Value.absent()
+          : Value(createdBy),
+      effectivePermission: effectivePermission == null && nullToAbsent
+          ? const Value.absent()
+          : Value(effectivePermission),
       seq: Value(seq),
       dirty: Value(dirty),
     );
@@ -458,6 +527,10 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
       updatedAt: serializer.fromJson<int>(json['updatedAt']),
       deletedAt: serializer.fromJson<int?>(json['deletedAt']),
       createdOn: serializer.fromJson<String?>(json['createdOn']),
+      createdBy: serializer.fromJson<int?>(json['createdBy']),
+      effectivePermission: serializer.fromJson<String?>(
+        json['effectivePermission'],
+      ),
       seq: serializer.fromJson<int>(json['seq']),
       dirty: serializer.fromJson<bool>(json['dirty']),
     );
@@ -478,6 +551,8 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
       'updatedAt': serializer.toJson<int>(updatedAt),
       'deletedAt': serializer.toJson<int?>(deletedAt),
       'createdOn': serializer.toJson<String?>(createdOn),
+      'createdBy': serializer.toJson<int?>(createdBy),
+      'effectivePermission': serializer.toJson<String?>(effectivePermission),
       'seq': serializer.toJson<int>(seq),
       'dirty': serializer.toJson<bool>(dirty),
     };
@@ -496,6 +571,8 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
     int? updatedAt,
     Value<int?> deletedAt = const Value.absent(),
     Value<String?> createdOn = const Value.absent(),
+    Value<int?> createdBy = const Value.absent(),
+    Value<String?> effectivePermission = const Value.absent(),
     int? seq,
     bool? dirty,
   }) => ItemRow(
@@ -511,6 +588,10 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
     updatedAt: updatedAt ?? this.updatedAt,
     deletedAt: deletedAt.present ? deletedAt.value : this.deletedAt,
     createdOn: createdOn.present ? createdOn.value : this.createdOn,
+    createdBy: createdBy.present ? createdBy.value : this.createdBy,
+    effectivePermission: effectivePermission.present
+        ? effectivePermission.value
+        : this.effectivePermission,
     seq: seq ?? this.seq,
     dirty: dirty ?? this.dirty,
   );
@@ -530,6 +611,10 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
       updatedAt: data.updatedAt.present ? data.updatedAt.value : this.updatedAt,
       deletedAt: data.deletedAt.present ? data.deletedAt.value : this.deletedAt,
       createdOn: data.createdOn.present ? data.createdOn.value : this.createdOn,
+      createdBy: data.createdBy.present ? data.createdBy.value : this.createdBy,
+      effectivePermission: data.effectivePermission.present
+          ? data.effectivePermission.value
+          : this.effectivePermission,
       seq: data.seq.present ? data.seq.value : this.seq,
       dirty: data.dirty.present ? data.dirty.value : this.dirty,
     );
@@ -550,6 +635,8 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
           ..write('updatedAt: $updatedAt, ')
           ..write('deletedAt: $deletedAt, ')
           ..write('createdOn: $createdOn, ')
+          ..write('createdBy: $createdBy, ')
+          ..write('effectivePermission: $effectivePermission, ')
           ..write('seq: $seq, ')
           ..write('dirty: $dirty')
           ..write(')'))
@@ -570,6 +657,8 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
     updatedAt,
     deletedAt,
     createdOn,
+    createdBy,
+    effectivePermission,
     seq,
     dirty,
   );
@@ -589,6 +678,8 @@ class ItemRow extends DataClass implements Insertable<ItemRow> {
           other.updatedAt == this.updatedAt &&
           other.deletedAt == this.deletedAt &&
           other.createdOn == this.createdOn &&
+          other.createdBy == this.createdBy &&
+          other.effectivePermission == this.effectivePermission &&
           other.seq == this.seq &&
           other.dirty == this.dirty);
 }
@@ -606,6 +697,8 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
   final Value<int> updatedAt;
   final Value<int?> deletedAt;
   final Value<String?> createdOn;
+  final Value<int?> createdBy;
+  final Value<String?> effectivePermission;
   final Value<int> seq;
   final Value<bool> dirty;
   final Value<int> rowid;
@@ -622,6 +715,8 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
     this.updatedAt = const Value.absent(),
     this.deletedAt = const Value.absent(),
     this.createdOn = const Value.absent(),
+    this.createdBy = const Value.absent(),
+    this.effectivePermission = const Value.absent(),
     this.seq = const Value.absent(),
     this.dirty = const Value.absent(),
     this.rowid = const Value.absent(),
@@ -639,6 +734,8 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
     required int updatedAt,
     this.deletedAt = const Value.absent(),
     this.createdOn = const Value.absent(),
+    this.createdBy = const Value.absent(),
+    this.effectivePermission = const Value.absent(),
     this.seq = const Value.absent(),
     this.dirty = const Value.absent(),
     this.rowid = const Value.absent(),
@@ -660,6 +757,8 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
     Expression<int>? updatedAt,
     Expression<int>? deletedAt,
     Expression<String>? createdOn,
+    Expression<int>? createdBy,
+    Expression<String>? effectivePermission,
     Expression<int>? seq,
     Expression<bool>? dirty,
     Expression<int>? rowid,
@@ -677,6 +776,9 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
       if (updatedAt != null) 'updated_at': updatedAt,
       if (deletedAt != null) 'deleted_at': deletedAt,
       if (createdOn != null) 'created_on': createdOn,
+      if (createdBy != null) 'created_by': createdBy,
+      if (effectivePermission != null)
+        'effective_permission': effectivePermission,
       if (seq != null) 'seq': seq,
       if (dirty != null) 'dirty': dirty,
       if (rowid != null) 'rowid': rowid,
@@ -696,6 +798,8 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
     Value<int>? updatedAt,
     Value<int?>? deletedAt,
     Value<String?>? createdOn,
+    Value<int?>? createdBy,
+    Value<String?>? effectivePermission,
     Value<int>? seq,
     Value<bool>? dirty,
     Value<int>? rowid,
@@ -713,6 +817,8 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
       updatedAt: updatedAt ?? this.updatedAt,
       deletedAt: deletedAt ?? this.deletedAt,
       createdOn: createdOn ?? this.createdOn,
+      createdBy: createdBy ?? this.createdBy,
+      effectivePermission: effectivePermission ?? this.effectivePermission,
       seq: seq ?? this.seq,
       dirty: dirty ?? this.dirty,
       rowid: rowid ?? this.rowid,
@@ -758,6 +864,12 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
     if (createdOn.present) {
       map['created_on'] = Variable<String>(createdOn.value);
     }
+    if (createdBy.present) {
+      map['created_by'] = Variable<int>(createdBy.value);
+    }
+    if (effectivePermission.present) {
+      map['effective_permission'] = Variable<String>(effectivePermission.value);
+    }
     if (seq.present) {
       map['seq'] = Variable<int>(seq.value);
     }
@@ -785,6 +897,8 @@ class ItemsCompanion extends UpdateCompanion<ItemRow> {
           ..write('updatedAt: $updatedAt, ')
           ..write('deletedAt: $deletedAt, ')
           ..write('createdOn: $createdOn, ')
+          ..write('createdBy: $createdBy, ')
+          ..write('effectivePermission: $effectivePermission, ')
           ..write('seq: $seq, ')
           ..write('dirty: $dirty, ')
           ..write('rowid: $rowid')
@@ -3073,6 +3187,8 @@ typedef $$ItemsTableCreateCompanionBuilder = ItemsCompanion Function({
   required int updatedAt,
   Value<int?> deletedAt,
   Value<String?> createdOn,
+  Value<int?> createdBy,
+  Value<String?> effectivePermission,
   Value<int> seq,
   Value<bool> dirty,
   Value<int> rowid,
@@ -3090,6 +3206,8 @@ typedef $$ItemsTableUpdateCompanionBuilder = ItemsCompanion Function({
   Value<int> updatedAt,
   Value<int?> deletedAt,
   Value<String?> createdOn,
+  Value<int?> createdBy,
+  Value<String?> effectivePermission,
   Value<int> seq,
   Value<bool> dirty,
   Value<int> rowid,
@@ -3160,6 +3278,16 @@ class $$ItemsTableFilterComposer extends Composer<_$AppDb, $ItemsTable> {
 
   ColumnFilters<String> get createdOn => $composableBuilder(
     column: $table.createdOn,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get createdBy => $composableBuilder(
+    column: $table.createdBy,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get effectivePermission => $composableBuilder(
+    column: $table.effectivePermission,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3242,6 +3370,16 @@ class $$ItemsTableOrderingComposer extends Composer<_$AppDb, $ItemsTable> {
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<int> get createdBy => $composableBuilder(
+    column: $table.createdBy,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get effectivePermission => $composableBuilder(
+    column: $table.effectivePermission,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get seq => $composableBuilder(
     column: $table.seq,
     builder: (column) => ColumnOrderings(column),
@@ -3299,6 +3437,14 @@ class $$ItemsTableAnnotationComposer extends Composer<_$AppDb, $ItemsTable> {
   GeneratedColumn<String> get createdOn =>
       $composableBuilder(column: $table.createdOn, builder: (column) => column);
 
+  GeneratedColumn<int> get createdBy =>
+      $composableBuilder(column: $table.createdBy, builder: (column) => column);
+
+  GeneratedColumn<String> get effectivePermission => $composableBuilder(
+    column: $table.effectivePermission,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<int> get seq =>
       $composableBuilder(column: $table.seq, builder: (column) => column);
 
@@ -3346,6 +3492,8 @@ class $$ItemsTableTableManager
                 Value<int> updatedAt = const Value.absent(),
                 Value<int?> deletedAt = const Value.absent(),
                 Value<String?> createdOn = const Value.absent(),
+                Value<int?> createdBy = const Value.absent(),
+                Value<String?> effectivePermission = const Value.absent(),
                 Value<int> seq = const Value.absent(),
                 Value<bool> dirty = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
@@ -3362,6 +3510,8 @@ class $$ItemsTableTableManager
                 updatedAt: updatedAt,
                 deletedAt: deletedAt,
                 createdOn: createdOn,
+                createdBy: createdBy,
+                effectivePermission: effectivePermission,
                 seq: seq,
                 dirty: dirty,
                 rowid: rowid,
@@ -3380,6 +3530,8 @@ class $$ItemsTableTableManager
                 required int updatedAt,
                 Value<int?> deletedAt = const Value.absent(),
                 Value<String?> createdOn = const Value.absent(),
+                Value<int?> createdBy = const Value.absent(),
+                Value<String?> effectivePermission = const Value.absent(),
                 Value<int> seq = const Value.absent(),
                 Value<bool> dirty = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
@@ -3396,6 +3548,8 @@ class $$ItemsTableTableManager
                 updatedAt: updatedAt,
                 deletedAt: deletedAt,
                 createdOn: createdOn,
+                createdBy: createdBy,
+                effectivePermission: effectivePermission,
                 seq: seq,
                 dirty: dirty,
                 rowid: rowid,

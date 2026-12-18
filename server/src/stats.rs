@@ -171,3 +171,48 @@ pub async fn backfill_pending(pool: &Db) -> Result<usize, sqlx::Error> {
     }
     Ok(built)
 }
+
+/// Seed the TRACK-112 scored perfect days for every account migration 0018 left unseeded.
+///
+/// Runs once after the migrations on an upgraded database, before the server listens: each
+/// account's ended days are scored under the definitions stored at upgrade time, which is
+/// exactly what the old rules computed, so the upgrade itself changes no score. Each account
+/// seeds in its own transaction and is marked seeded only then, so an interrupted upgrade
+/// retries the rest at the next start.
+pub async fn backfill_scored_perfect_days(pool: &Db) -> Result<usize, sqlx::Error> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stats_perfect_day')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !present {
+        // A test-built migrator without migration 0018: nothing to seed.
+        return Ok(0);
+    }
+    let pending: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM stats_state WHERE perfect_seeded = 0 ORDER BY user_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut seeded = 0;
+    for user_id in pending {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+        if !exists {
+            continue;
+        }
+        UserDb::new(pool, user_id)
+            .seed_scored_perfect_days()
+            .await?;
+        seeded += 1;
+    }
+    if seeded > 0 {
+        tracing::debug!(
+            users = seeded,
+            "seeded scored perfect days from retained history"
+        );
+    }
+    Ok(seeded)
+}

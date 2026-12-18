@@ -113,6 +113,25 @@ pub(crate) fn scheduled_on_parts(
 }
 
 pub fn compute(items: &[Item], completions: &[Completion], today: NaiveDate) -> Stats {
+    compute_with_scored(items, completions, today, None, &BTreeSet::new())
+}
+
+/// [`compute`] with persisted perfect-day scoring (TRACK-112).
+///
+/// Dates at or before `scored_through` have already been scored exactly once: such a date is
+/// perfect exactly when it is in `scored_perfect`, whatever the current item definitions say,
+/// so a weekday edit, deactivation or delete after the day ended cannot revoke or create the
+/// bonus. Dates after the watermark are scored live from the current definitions, which covers
+/// today and ended days no write has frozen yet. A scored date whose completions no longer
+/// count under the current definitions (its item was deleted) still appears through the scored
+/// set. With no watermark this is exactly [`compute`].
+pub fn compute_with_scored(
+    items: &[Item],
+    completions: &[Completion],
+    today: NaiveDate,
+    scored_through: Option<NaiveDate>,
+    scored_perfect: &BTreeSet<String>,
+) -> Stats {
     let live: HashMap<&str, &Item> = items
         .iter()
         .filter(|i| i.deleted_at.is_none())
@@ -131,19 +150,40 @@ pub fn compute(items: &[Item], completions: &[Completion], today: NaiveDate) -> 
         }
     }
 
-    // Perfect day: at least one chore/habit scheduled, and every one of them done.
+    // Perfect day: at least one chore/habit scheduled, and every one of them done. A date at or
+    // before the scored watermark is settled instead: it counts exactly when the persisted
+    // record says it scored perfect, so later definition edits cannot rescore it either way.
     let dates: BTreeSet<NaiveDate> = done.values().flatten().copied().collect();
     let mut perfect_days = Vec::new();
     for date in dates {
-        let scheduled: Vec<&&Item> = live.values().filter(|i| scheduled_on(i, date)).collect();
-        if !scheduled.is_empty()
-            && scheduled
-                .iter()
-                .all(|i| done.get(i.id.as_str()).is_some_and(|s| s.contains(&date)))
-        {
+        let ds = date.format("%Y-%m-%d").to_string();
+        let settled = scored_through.is_some_and(|through| date <= through);
+        let perfect = if settled {
+            scored_perfect.contains(&ds)
+        } else {
+            let scheduled: Vec<&&Item> = live.values().filter(|i| scheduled_on(i, date)).collect();
+            !scheduled.is_empty()
+                && scheduled
+                    .iter()
+                    .all(|i| done.get(i.id.as_str()).is_some_and(|s| s.contains(&date)))
+        };
+        if perfect {
             xp += PERFECT_DAY_BONUS;
-            perfect_days.push(date.format("%Y-%m-%d").to_string());
+            perfect_days.push(ds);
         }
+    }
+    // A scored perfect day can outlive the completions that earned it (the item was deleted),
+    // so add any settled scored dates the live candidate set no longer contains.
+    if let Some(through) = scored_through {
+        for ds in scored_perfect {
+            if let Some(day) = parse(ds) {
+                if day <= through && !perfect_days.contains(ds) {
+                    xp += PERFECT_DAY_BONUS;
+                    perfect_days.push(ds.clone());
+                }
+            }
+        }
+        perfect_days.sort();
     }
 
     // Streaks: consecutive completed days ending today, or yesterday if today is not done yet.
@@ -183,6 +223,11 @@ mod tests {
         today: String,
         items: Vec<Item>,
         completions: Vec<Completion>,
+        /// TRACK-112: the persisted scored watermark and perfect dates, when the case pins them.
+        #[serde(default)]
+        scored_through: Option<String>,
+        #[serde(default)]
+        scored_perfect_days: Vec<String>,
         expect: Expect,
     }
 
@@ -192,7 +237,14 @@ mod tests {
             serde_json::from_str(include_str!("../../spec/xp_vectors.json")).unwrap();
         assert!(!cases.is_empty());
         for c in cases {
-            let s = compute(&c.items, &c.completions, parse(&c.today).unwrap());
+            let scored: BTreeSet<String> = c.scored_perfect_days.iter().cloned().collect();
+            let s = compute_with_scored(
+                &c.items,
+                &c.completions,
+                parse(&c.today).unwrap(),
+                c.scored_through.as_deref().and_then(parse),
+                &scored,
+            );
             assert_eq!(s.xp, c.expect.xp, "{}: xp", c.name);
             assert_eq!(s.level, c.expect.level, "{}: level", c.name);
             assert_eq!(

@@ -330,6 +330,9 @@ async fn prepare(
     // TRACK-72: an upgraded database builds its statistics ledger once, per account, before
     // the listener starts. A fresh or already-built database does nothing here.
     crate::stats::backfill_pending(pool).await?;
+    // TRACK-112: seed scored perfect days once per pre-existing account, from what the old
+    // rules compute over retained history, before the listener starts.
+    crate::stats::backfill_scored_perfect_days(pool).await?;
     if let Some(name) = admin_name {
         crate::users::apply_admin_name(pool, name).await?;
     }

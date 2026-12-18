@@ -11,6 +11,7 @@ import '../data/sync.dart';
 import '../push.dart';
 import '../state.dart';
 import '../theme.dart';
+import 'family.dart';
 import 'items.dart';
 import 'pair.dart';
 import 'server_settings.dart';
@@ -296,6 +297,7 @@ class SettingsScreen extends ConsumerWidget {
             onTap: () async =>
                 toast('Added ${await ctl.addStarterChores()} chores'),
           ),
+          if (paired) const FamilySettingsSection(),
           const SectionHeader('Feedback'),
           Panel(
             padding: const EdgeInsets.symmetric(horizontal: 12),

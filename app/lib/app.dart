@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'fx/fx.dart';
 import 'state.dart';
 import 'theme.dart';
+import 'ui/family.dart';
 import 'ui/pair.dart';
 import 'ui/settings.dart';
 import 'ui/stats.dart';
@@ -123,34 +124,43 @@ class _ShellState extends ConsumerState<Shell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    // The Children tab exists only while at least one child is linked, so single users
+    // see exactly the original four tabs.
+    final hasChildren = ref.watch(linkedChildrenProvider).isNotEmpty;
+    final screens = <Widget>[
+      const TodayScreen(),
+      const TodosScreen(),
+      if (hasChildren) const ChildrenScreen(),
+      const StatsScreen(),
+      const SettingsScreen(),
+    ];
+    final index = _tab.clamp(0, screens.length - 1);
     return Scaffold(
-      body: IndexedStack(
-        index: _tab,
-        children: const [
-          TodayScreen(),
-          TodosScreen(),
-          StatsScreen(),
-          SettingsScreen(),
-        ],
-      ),
+      body: IndexedStack(index: index, children: screens),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
+        selectedIndex: index,
         onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(
+        destinations: [
+          const NavigationDestination(
             icon: Icon(Icons.calendar_today_outlined),
             selectedIcon: Icon(Icons.calendar_today),
             label: 'Today',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.checklist_rounded),
             label: 'To-dos',
           ),
-          NavigationDestination(
+          if (hasChildren)
+            const NavigationDestination(
+              icon: Icon(Icons.group_outlined),
+              selectedIcon: Icon(Icons.group),
+              label: 'Children',
+            ),
+          const NavigationDestination(
             icon: Icon(Icons.bar_chart_rounded),
             label: 'Stats',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.settings_outlined),
             selectedIcon: Icon(Icons.settings),
             label: 'Settings',

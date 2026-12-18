@@ -34,9 +34,10 @@ This stack adds migrations `0002_users.sql`, `0004_pair_rate_limits.sql`,
 `0007_user_settings.sql`, `0008_invites.sql`, `0009_public_auth_limits.sql`,
 `0010_user_disabled.sql`, `0011_authenticated_rate_limits.sql`,
 `0012_install_provenance.sql`, `0013_item_created_on.sql`,
-`0014_stats_ledger.sql`, `0015_family.sql`, `0016_family_codes.sql` and
-`0017_family_alerts.sql`. They are applied automatically at server start, each in its own
-transaction. The embedded set is `1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17`. 0004's
+`0014_stats_ledger.sql`, `0015_family.sql`, `0016_family_codes.sql`,
+`0017_family_alerts.sql` and `0018_scored_perfect_days.sql`. They are applied automatically at
+server start, each in its own transaction. The embedded set is
+`1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18`. 0004's
 `pair_rate_limits` table stays reserved and has no writer: the live pairing and signup
 admission is 0009's `public_auth_limits`. A database that already recorded 0004 is adopted
 by the same start, keeping its checksum and table. 0002 adds a `users` table, gives all existing data to the first user (the admin) and
@@ -54,8 +55,11 @@ exact. 0015 adds `family_links` plus nullable `items.created_by` and
 override, so no current behavior changes. 0016 adds `family_codes` and the per-code attempt
 budget; it creates no links and grants nothing. 0017 adds the durable `family_alerts` queue for
 optional parent completion alerts; it is empty on upgrade and sends nothing until a parent turns
-`notify_on_complete` on for an active link. Phones keep working without an app update: the sync
-generation fields are additive, and a request without them keeps the old behaviour.
+`notify_on_complete` on for an active link. 0018 adds the persisted scored perfect-day record;
+at the first start after upgrading, each account is seeded from what the existing rules compute
+over its retained history, so no score changes on upgrade, and from then on a scored day cannot
+be rescored by later edits or deletes. Phones keep working without an app update: the sync
+generation and scored fields are additive, and a request without them keeps the old behaviour.
 
 **This source branch is not a deployment approval.** Routes, reminder settings and scheduler
 are per-user here, but the upstream candidates and the rest of the multi-user stack still need

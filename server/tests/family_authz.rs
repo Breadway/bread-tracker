@@ -1129,3 +1129,79 @@ async fn parent_writes_maintain_the_child_statistics_ledger() {
     assert_eq!(stats["xp"], 0);
     assert_eq!(child_stats(&h, &parent, child_id).await.1["xp"], 0);
 }
+
+/// TRACK-59: the parent item routes accept a per-item permission override (set on create,
+/// changed or cleared on update) and validate it, and the links view carries the other
+/// party's id so clients can address the per-child routes without matching display names.
+#[tokio::test]
+async fn parent_routes_accept_and_clear_a_permission_override() {
+    let h = harness().await;
+    let (child_id, child) = user_with_token(&h, "Kid").await;
+    let (_parent_id, parent) = user_with_token(&h, "Parent").await;
+    let (link, _, _) = active_link(&h, &child, &parent).await;
+    assert_eq!(set_default(&h, &parent, link, "full").await, StatusCode::OK);
+
+    let (_, body) = call(&h.app, "GET", "/family/links", Some(&parent), None).await;
+    assert_eq!(body["links"][0]["other_id"], child_id);
+    assert_eq!(body["links"][0]["other_name"], "Kid");
+
+    let mut body_in = create_body(P1, "chore", "Bins", 10);
+    body_in["permission_override"] = json!("complete_only");
+    let (status, body) = create_item(&h, &parent, child_id, body_in).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["permission_override"], "complete_only");
+    assert_eq!(body["effective_permission"], "complete_only");
+
+    // The override binds the child even though the link default is full.
+    let stored = stored_item(&h, child_id, P1).await;
+    let (status, body) = sync_batch(
+        &h,
+        &child,
+        json!({"items": [edit(&stored, json!({"name": "No"}))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["refused"][0]["fields"], json!(["name"]));
+
+    // An invalid override is refused on update and changes nothing.
+    let (status, _) = update_item(
+        &h,
+        &parent,
+        child_id,
+        P1,
+        json!({"permission_override": "whatever"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(stored_item(&h, child_id, P1).await, stored);
+
+    // Clearing the override with an explicit null returns the item to the link default.
+    let (status, body) = update_item(
+        &h,
+        &parent,
+        child_id,
+        P1,
+        json!({"permission_override": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["permission_override"].is_null(), "{body}");
+    assert_eq!(body["effective_permission"], "full");
+
+    let stored = stored_item(&h, child_id, P1).await;
+    let (status, body) = sync_batch(
+        &h,
+        &child,
+        json!({"items": [edit(&stored, json!({"name": "Now allowed"}))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("refused").is_none(), "{body}");
+    assert_eq!(stored_item(&h, child_id, P1).await.name, "Now allowed");
+
+    // An invalid override is refused on create too.
+    let mut bad = create_body(P2, "chore", "Bad", 10);
+    bad["permission_override"] = json!("bogus");
+    let (status, _) = create_item(&h, &parent, child_id, bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

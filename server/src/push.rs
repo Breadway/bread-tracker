@@ -132,18 +132,35 @@ pub fn fcm_payload(msg: &Message, mode: PushMode) -> serde_json::Value {
             }
         }),
         PushMode::Data => {
-            // Data values must be strings. The app turns this into a notification itself.
+            // Data values must be strings. The app turns reminder data into a notification
+            // itself so it can add the Mark done action. Test notifications have no item to
+            // act on and are ignored by the reminder parser, so keep the notification block
+            // for them: Android shows it directly and the foreground handler mirrors it.
             let mut data = msg.data.clone();
             data.insert("title".into(), msg.title.clone());
             data.insert("body".into(), msg.body.clone());
             data.insert("channel_id".into(), CHANNEL_ID.into());
-            serde_json::json!({
-                "message": {
-                    "token": msg.token,
-                    "data": data,
-                    "android": { "priority": "HIGH" }
-                }
-            })
+            if msg.data.get("kind").is_some_and(|kind| kind == "test") {
+                serde_json::json!({
+                    "message": {
+                        "token": msg.token,
+                        "notification": { "title": msg.title, "body": msg.body },
+                        "data": data,
+                        "android": {
+                            "priority": "HIGH",
+                            "notification": { "channel_id": CHANNEL_ID }
+                        }
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "message": {
+                        "token": msg.token,
+                        "data": data,
+                        "android": { "priority": "HIGH" }
+                    }
+                })
+            }
         }
     }
 }
@@ -745,6 +762,25 @@ mod tests {
             d.as_object().unwrap().values().all(|x| x.is_string()),
             "FCM data values must be strings"
         );
+    }
+
+    #[test]
+    fn data_mode_test_notification_keeps_the_notification_block() {
+        let test_msg = Message {
+            token: "tok".into(),
+            title: "Bread Tracker".into(),
+            body: "Test notification".into(),
+            data: HashMap::from([("kind".to_string(), "test".to_string())]),
+        };
+        let v = fcm_payload(&test_msg, PushMode::Data);
+        assert_eq!(v["message"]["notification"]["title"], "Bread Tracker");
+        assert_eq!(v["message"]["notification"]["body"], "Test notification");
+        assert_eq!(v["message"]["data"]["kind"], "test");
+        assert_eq!(
+            v["message"]["android"]["notification"]["channel_id"],
+            "reminders"
+        );
+        assert_eq!(v["message"]["android"]["priority"], "HIGH");
     }
 
     #[test]

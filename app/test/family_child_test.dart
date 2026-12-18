@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tracker/data/api.dart';
 import 'package:tracker/data/database.dart';
 import 'package:tracker/data/store.dart';
+import 'package:tracker/data/sync.dart';
 import 'package:tracker/state.dart';
 import 'package:tracker/ui/family.dart';
 import 'package:tracker/ui/items.dart';
@@ -23,6 +24,43 @@ class MemStore extends Store {
   Future<void> saveToken(String t) async => _t = t;
   @override
   Future<void> clearToken() async => _t = null;
+}
+
+/// Answers every sync with the post-revoke shape of the assigned item: `created_by` is the
+/// child (5) again and `effective_permission` is absent entirely (the server omits it when
+/// no link is active). This is the row the seq-bumped revoke makes an incremental pull
+/// resend.
+class ClearedRowApi extends Api {
+  ClearedRowApi() : super('http://fake', token: 't');
+
+  @override
+  Future<Map<String, dynamic>> sync(
+    int since,
+    List<Map<String, dynamic>> items,
+    List<Map<String, dynamic>> completions, {
+    String? epoch,
+  }) async => {
+    'cursor': 42,
+    'items': [
+      {
+        'id': 'p1',
+        'kind': 'chore',
+        'name': 'Bins',
+        'weekdays': 127,
+        'remind_time': null,
+        'points': 10,
+        'due_date': null,
+        'sort': 0,
+        'active': true,
+        'updated_at': 9999,
+        'deleted_at': null,
+        'created_by': 5,
+        'seq': 77,
+      },
+    ],
+    'completions': <dynamic>[],
+    'server_time': 1,
+  };
 }
 
 class FakeFamilyApi extends Api {
@@ -142,6 +180,30 @@ Future<void> openEditor(
 }
 
 void main() {
+  test('resent cleared-provenance row lifts the local restriction', () async {
+    final (db, container, _) = await setup();
+    await seedItem(db, effectivePermission: 'complete_only');
+    final before = await db.select(db.items).getSingle();
+    expect(before.createdBy, parentId);
+    expect(before.effectivePermission, 'complete_only');
+
+    final engine = SyncEngine(
+      db,
+      container.read(storeProvider),
+      apiFactory: (_, _) => ClearedRowApi(),
+    );
+    expect(await engine.sync(), SyncStatus.idle);
+
+    final after = await db.select(db.items).getSingle();
+    expect(after.createdBy, 5, reason: 'provenance cleared back to the child');
+    expect(
+      after.effectivePermission,
+      isNull,
+      reason:
+          'absent effective_permission on a resent row clears the restriction',
+    );
+  });
+
   testWidgets('complete_only editor disables fields and hides delete', (
     tester,
   ) async {
@@ -288,7 +350,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Create a family code'), findsOneWidget);
-    expect(find.text('Link a child'), findsOneWidget);
+    expect(find.text('Link a child'), findsNothing);
+    expect(find.text("I have a child's code"), findsOneWidget);
     expect(find.textContaining('Waiting for them to accept'), findsNothing);
     expect(find.textContaining('Wants to link to you'), findsNothing);
     expect(find.textContaining('cannot see your own items'), findsNothing);

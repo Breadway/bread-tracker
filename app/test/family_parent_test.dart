@@ -356,7 +356,7 @@ void main() {
       findsOneWidget,
     );
 
-    await tester.tap(find.text('Link a child'));
+    await tester.tap(find.text("I have a child's code"));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'WRONG');
     await tester.tap(find.text('Link child'));

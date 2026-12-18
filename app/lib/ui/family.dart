@@ -111,9 +111,9 @@ class _FamilySettingsSectionState extends ConsumerState<FamilySettingsSection> {
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
-              'Family links let a parent assign items to your list, or you assign '
-              'items to a child. Nothing is shared until a link is accepted. '
-              'With no parent linked, everything here works exactly as before.',
+              'Family links let a parent assign items to your list. Nothing is '
+              'shared until a link is accepted. With no parent linked, '
+              'everything here works exactly as before.',
               style: TextStyle(color: p.dim),
             ),
           ),
@@ -144,29 +144,57 @@ class _FamilySettingsSectionState extends ConsumerState<FamilySettingsSection> {
           _OutgoingLinkPanel(link: link, onChanged: _reload),
           const SizedBox(height: 8),
         ],
-        PanelButton(
-          icon: Icons.family_restroom,
-          title: 'Link a child',
-          subtitle: 'Enter a family code from your child',
-          onTap: () async {
-            final linked = await showDialog<bool>(
+        // With no links at all, this account is in the child position: the only
+        // primary entry is creating a code. The parent direction stays available as
+        // a secondary, parent-addressed action for accounts that also act as parents,
+        // and becomes a full button once any link exists.
+        if (noLinksAtAll) ...[
+          PanelButton(
+            icon: Icons.qr_code_2,
+            title: 'Create a family code',
+            subtitle: 'For a parent to link to you. Expires in 15 minutes.',
+            onTap: () => showDialog<void>(
               context: context,
-              builder: (_) => const _LinkChildDialog(),
-            );
-            if (linked == true) _reload();
-          },
-        ),
-        const SizedBox(height: 8),
-        PanelButton(
-          icon: Icons.qr_code_2,
-          title: 'Create a family code',
-          subtitle:
-              'For a parent to link to you. Expires in 15 minutes.',
-          onTap: () => showDialog<void>(
-            context: context,
-            builder: (_) => const _FamilyCodeDialog(),
+              builder: (_) => const _FamilyCodeDialog(),
+            ),
           ),
-        ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: () async {
+                final linked = await showDialog<bool>(
+                  context: context,
+                  builder: (_) => const _LinkChildDialog(),
+                );
+                if (linked == true) _reload();
+              },
+              child: const Text("I have a child's code"),
+            ),
+          ),
+        ] else ...[
+          PanelButton(
+            icon: Icons.family_restroom,
+            title: 'Link a child',
+            subtitle: 'Enter a family code from your child',
+            onTap: () async {
+              final linked = await showDialog<bool>(
+                context: context,
+                builder: (_) => const _LinkChildDialog(),
+              );
+              if (linked == true) _reload();
+            },
+          ),
+          const SizedBox(height: 8),
+          PanelButton(
+            icon: Icons.qr_code_2,
+            title: 'Create a family code',
+            subtitle: 'For a parent to link to you. Expires in 15 minutes.',
+            onTap: () => showDialog<void>(
+              context: context,
+              builder: (_) => const _FamilyCodeDialog(),
+            ),
+          ),
+        ],
       ],
     );
   }

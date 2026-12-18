@@ -315,6 +315,7 @@ struct FamilyLinkResp {
     status: String,
     permission: String,
     notify_on_complete: bool,
+    other_id: i64,
     other_name: String,
     created_at: i64,
     accepted_at: Option<i64>,
@@ -332,6 +333,7 @@ impl From<family::LinkInfo> for FamilyLinkResp {
             status: link.status,
             permission: link.permission,
             notify_on_complete: link.notify_on_complete,
+            other_id: link.other_id,
             other_name: link.other_name,
             created_at: link.created_at,
             accepted_at: link.accepted_at,
@@ -549,6 +551,9 @@ struct FamilyItemCreateReq {
     sort: i64,
     #[serde(default = "default_active")]
     active: bool,
+    /// Optional per-item permission override, validated on the write path.
+    #[serde(default)]
+    permission_override: Option<String>,
 }
 
 impl FamilyItemCreateReq {
@@ -568,7 +573,7 @@ impl FamilyItemCreateReq {
             deleted_at: None,
             created_on: None,
             created_by: None,
-            permission_override: None,
+            permission_override: self.permission_override,
             effective_permission: None,
             seq: 0,
         }
@@ -601,6 +606,9 @@ struct FamilyItemUpdateReq {
     sort: Option<i64>,
     #[serde(default)]
     active: Option<bool>,
+    /// Absent keeps the stored override; an explicit null clears it to the link default.
+    #[serde(default, deserialize_with = "some_option")]
+    permission_override: Option<Option<String>>,
 }
 
 impl From<FamilyItemUpdateReq> for family::ItemPatch {
@@ -614,6 +622,7 @@ impl From<FamilyItemUpdateReq> for family::ItemPatch {
             due_date: req.due_date,
             sort: req.sort,
             active: req.active,
+            permission_override: req.permission_override,
         }
     }
 }

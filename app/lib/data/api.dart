@@ -35,6 +35,65 @@ class AccountInfo {
   }
 }
 
+/// One family link as the caller sees it (`GET /family/links`).
+class FamilyLink {
+  const FamilyLink({
+    required this.id,
+    required this.direction,
+    required this.status,
+    required this.permission,
+    required this.notifyOnComplete,
+    required this.otherId,
+    required this.otherName,
+    this.pendingExpiresAt,
+    this.pendingExpired = false,
+  });
+
+  factory FamilyLink.fromJson(Map<String, dynamic> j) => FamilyLink(
+    id: (j['id'] as num).toInt(),
+    direction: (j['direction'] as String?) ?? '',
+    status: (j['status'] as String?) ?? '',
+    permission: (j['permission'] as String?) ?? 'complete_only',
+    notifyOnComplete: (j['notify_on_complete'] as bool?) ?? false,
+    otherId: (j['other_id'] as num?)?.toInt() ?? 0,
+    otherName: (j['other_name'] as String?) ?? '',
+    pendingExpiresAt: (j['pending_expires_at'] as num?)?.toInt(),
+    pendingExpired: (j['pending_expired'] as bool?) ?? false,
+  );
+
+  final int id;
+  final String direction;
+  final String status;
+  final String permission;
+  final bool notifyOnComplete;
+  final int otherId;
+  final String otherName;
+  final int? pendingExpiresAt;
+  final bool pendingExpired;
+
+  bool get isActiveParentLink => direction == 'parent' && status == 'active';
+  bool get isActiveChildLink => direction == 'child' && status == 'active';
+}
+
+/// One active child in the parent's `/family/children` listing.
+class FamilyChild {
+  const FamilyChild({
+    required this.userId,
+    required this.name,
+    required this.permission,
+  });
+
+  factory FamilyChild.fromJson(Map<String, dynamic> j) => FamilyChild(
+    userId: (j['user_id'] as num).toInt(),
+    name: (j['name'] as String?) ?? '',
+    permission: (j['permission'] as String?) ?? 'complete_only',
+  );
+
+  final int userId;
+  final String name;
+  final String permission;
+}
+
 /// A short-lived code that adds another device to the signed-in account.
 class PairCode {
   const PairCode(this.code, this.expiresInSecs);
@@ -209,7 +268,72 @@ class Api {
   Future<Map<String, dynamic>> exportData() => _send('GET', '/export');
 
   /// Delete this account and all of its data on the server. [confirm] must be the account name.
-  Future<void> deleteAccount(String confirm) => _send('DELETE', '/account', {'confirm': confirm});
+  Future<void> deleteAccount(String confirm) =>
+      _send('DELETE', '/account', {'confirm': confirm});
+
+  // Family links (TRACK-59/60). The parent routes are separate from /sync by design.
+
+  Future<List<FamilyLink>> familyLinks() async {
+    final r = await _send('GET', '/family/links');
+    final links = (r['links'] as List?) ?? const [];
+    return [
+      for (final l in links.cast<Map<String, dynamic>>())
+        FamilyLink.fromJson(l),
+    ];
+  }
+
+  /// Redeem a child's family code into a pending link (parent side).
+  Future<FamilyLink> createFamilyLink(String code) async =>
+      FamilyLink.fromJson(await _send('POST', '/family/links', {'code': code}));
+
+  /// Accept a pending link (child side, TRACK-60).
+  Future<void> acceptFamilyLink(int id) =>
+      _send('POST', '/family/links/$id/accept');
+
+  Future<FamilyLink> updateFamilyLink(
+    int id,
+    Map<String, Object?> patch,
+  ) async =>
+      FamilyLink.fromJson(await _send('PUT', '/family/links/$id', patch));
+
+  Future<void> deleteFamilyLink(int id) => _send('DELETE', '/family/links/$id');
+
+  /// A single-use family code for this account as a child (child side, TRACK-60).
+  Future<PairCode> createFamilyCode() async {
+    final r = await _send('POST', '/family/code');
+    return PairCode(
+      r['code'] as String,
+      (r['expires_in_secs'] as num?)?.toInt() ?? 900,
+    );
+  }
+
+  /// Active children this parent may assign to.
+  Future<List<FamilyChild>> familyChildren() async {
+    final r = await _send('GET', '/family/children');
+    final children = (r['children'] as List?) ?? const [];
+    return [
+      for (final c in children.cast<Map<String, dynamic>>())
+        FamilyChild.fromJson(c),
+    ];
+  }
+
+  /// Assigned items, their completions and assigned-item stats for one active child.
+  Future<Map<String, dynamic>> familyChildProgress(int childId) =>
+      _send('GET', '/family/children/$childId/items');
+
+  Future<Map<String, dynamic>> createAssignedItem(
+    int childId,
+    Map<String, dynamic> body,
+  ) => _send('POST', '/family/children/$childId/items', body);
+
+  Future<Map<String, dynamic>> updateAssignedItem(
+    int childId,
+    String itemId,
+    Map<String, dynamic> patch,
+  ) => _send('PUT', '/family/children/$childId/items/$itemId', patch);
+
+  Future<void> deleteAssignedItem(int childId, String itemId) =>
+      _send('DELETE', '/family/children/$childId/items/$itemId');
 
   /// Ask the server to revoke this device's token.
   Future<void> signOut() => _send('DELETE', '/device');

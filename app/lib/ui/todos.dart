@@ -51,6 +51,9 @@ class _TodosScreenState extends ConsumerState<TodosScreen> {
         ref.watch(completionsProvider).value ?? const <CompletionRow>[];
     final doneIds = {for (final c in comps) c.itemId};
     final today = ref.watch(todayProvider);
+    final links =
+        ref.watch(familyLinksProvider).value ?? const <FamilyLinkRow>[];
+    final ownId = ref.watch(storeProvider).account?.userId;
     final ctl = ref.read(controllerProvider);
 
     final open = items.where((i) => !doneIds.contains(i.id)).toList()
@@ -78,6 +81,7 @@ class _TodosScreenState extends ConsumerState<TodosScreen> {
           onDismissed: (_) => ctl.deleteItem(t.id),
           child: TickRow(
             title: t.name,
+            subtitle: assignedByLabel(links, t.createdBy, ownId),
             done: done,
             // To-dos are done once; the completion date is the day they were ticked.
             onTap: (pos) => ctl.toggle(t, today, at: pos),

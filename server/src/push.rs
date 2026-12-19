@@ -120,6 +120,13 @@ impl PushMode {
 
 pub const CHANNEL_ID: &str = "reminders";
 
+/// Mirrors the app's `ReminderPayload.fromData` shape check: the app only builds a reminder
+/// from data with a non-empty `item_id` and `date` and a `kind` other than `test`.
+fn is_reminder_data(data: &HashMap<String, String>) -> bool {
+    let non_empty = |key: &str| data.get(key).is_some_and(|value| !value.is_empty());
+    non_empty("item_id") && non_empty("date") && data.get("kind").is_some_and(|kind| kind != "test")
+}
+
 /// The FCM HTTP v1 request body for one message.
 pub fn fcm_payload(msg: &Message, mode: PushMode) -> serde_json::Value {
     match mode {
@@ -133,14 +140,24 @@ pub fn fcm_payload(msg: &Message, mode: PushMode) -> serde_json::Value {
         }),
         PushMode::Data => {
             // Data values must be strings. The app turns reminder data into a notification
-            // itself so it can add the Mark done action. Test notifications have no item to
-            // act on and are ignored by the reminder parser, so keep the notification block
-            // for them: Android shows it directly and the foreground handler mirrors it.
+            // itself so it can add the Mark done action. Payloads that fail its reminder
+            // shape check (test notifications, family alerts with empty data) would be
+            // dropped without a notification block, so keep the block for non-reminders:
+            // Android shows it directly and the foreground handler mirrors it without a
+            // reminder payload or tap action.
             let mut data = msg.data.clone();
             data.insert("title".into(), msg.title.clone());
             data.insert("body".into(), msg.body.clone());
             data.insert("channel_id".into(), CHANNEL_ID.into());
-            if msg.data.get("kind").is_some_and(|kind| kind == "test") {
+            if is_reminder_data(&msg.data) {
+                serde_json::json!({
+                    "message": {
+                        "token": msg.token,
+                        "data": data,
+                        "android": { "priority": "HIGH" }
+                    }
+                })
+            } else {
                 serde_json::json!({
                     "message": {
                         "token": msg.token,
@@ -150,14 +167,6 @@ pub fn fcm_payload(msg: &Message, mode: PushMode) -> serde_json::Value {
                             "priority": "HIGH",
                             "notification": { "channel_id": CHANNEL_ID }
                         }
-                    }
-                })
-            } else {
-                serde_json::json!({
-                    "message": {
-                        "token": msg.token,
-                        "data": data,
-                        "android": { "priority": "HIGH" }
                     }
                 })
             }
@@ -764,15 +773,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn data_mode_test_notification_keeps_the_notification_block() {
-        let test_msg = Message {
+    fn test_msg() -> Message {
+        Message {
             token: "tok".into(),
             title: "Bread Tracker".into(),
             body: "Test notification".into(),
             data: HashMap::from([("kind".to_string(), "test".to_string())]),
-        };
-        let v = fcm_payload(&test_msg, PushMode::Data);
+        }
+    }
+
+    fn family_alert_msg() -> Message {
+        Message {
+            token: "tok".into(),
+            title: "Recycling".into(),
+            body: "Assigned item completed".into(),
+            data: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn data_mode_test_notification_keeps_the_notification_block() {
+        let v = fcm_payload(&test_msg(), PushMode::Data);
         assert_eq!(v["message"]["notification"]["title"], "Bread Tracker");
         assert_eq!(v["message"]["notification"]["body"], "Test notification");
         assert_eq!(v["message"]["data"]["kind"], "test");
@@ -781,6 +802,88 @@ mod tests {
             "reminders"
         );
         assert_eq!(v["message"]["android"]["priority"], "HIGH");
+    }
+
+    #[test]
+    fn data_mode_family_alert_keeps_the_notification_block() {
+        let v = fcm_payload(&family_alert_msg(), PushMode::Data);
+        assert_eq!(v["message"]["notification"]["title"], "Recycling");
+        assert_eq!(
+            v["message"]["notification"]["body"],
+            "Assigned item completed"
+        );
+        assert_eq!(
+            v["message"]["android"]["notification"]["channel_id"],
+            "reminders"
+        );
+        assert_eq!(v["message"]["android"]["priority"], "HIGH");
+        let d = &v["message"]["data"];
+        assert_eq!(d["title"], "Recycling");
+        assert_eq!(d["body"], "Assigned item completed");
+        assert_eq!(d["channel_id"], "reminders");
+        assert!(d.get("item_id").is_none());
+        assert!(d.get("date").is_none());
+        assert!(d.get("kind").is_none());
+        assert!(
+            d.as_object().unwrap().values().all(|x| x.is_string()),
+            "FCM data values must be strings"
+        );
+    }
+
+    #[test]
+    fn data_mode_non_reminder_shapes_keep_the_notification_block() {
+        // These fail the app's ReminderPayload.fromData check just like test pushes do.
+        let shapes = [
+            HashMap::from([
+                ("item_id".to_string(), "i1".to_string()),
+                ("date".to_string(), "2026-10-19".to_string()),
+            ]),
+            HashMap::from([
+                ("item_id".to_string(), "i1".to_string()),
+                ("date".to_string(), "2026-10-19".to_string()),
+                ("kind".to_string(), "test".to_string()),
+            ]),
+            HashMap::from([
+                ("item_id".to_string(), String::new()),
+                ("date".to_string(), "2026-10-19".to_string()),
+                ("kind".to_string(), "chore".to_string()),
+            ]),
+            HashMap::from([("kind".to_string(), "test".to_string())]),
+        ];
+        for data in shapes {
+            let m = Message {
+                token: "tok".into(),
+                title: "Title".into(),
+                body: "Body".into(),
+                data,
+            };
+            let v = fcm_payload(&m, PushMode::Data);
+            assert_eq!(v["message"]["notification"]["title"], "Title");
+            assert_eq!(v["message"]["notification"]["body"], "Body");
+            assert_eq!(
+                v["message"]["android"]["notification"]["channel_id"],
+                "reminders"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_mode_is_unchanged_for_every_shape() {
+        for m in [msg(), test_msg(), family_alert_msg()] {
+            let v = fcm_payload(&m, PushMode::Notification);
+            let expected = serde_json::json!({
+                "message": {
+                    "token": m.token,
+                    "notification": { "title": m.title, "body": m.body },
+                    "data": m.data,
+                    "android": {
+                        "priority": "HIGH",
+                        "notification": { "channel_id": CHANNEL_ID }
+                    }
+                }
+            });
+            assert_eq!(v, expected);
+        }
     }
 
     #[test]

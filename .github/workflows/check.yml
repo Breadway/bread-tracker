@@ -1,0 +1,139 @@
+name: check
+
+# GitHub-hosted edition of the former Forgejo check (INFRA-327):
+# server (fmt/clippy/tests), app (analyze/tests), the shared XP
+# rules, and the container build, on hosted runners with the
+# pinned Flutter 3.47.7 (matching the hestia runner) and Rust
+# 1.96.0 toolchains. Deliberately not on pull_request, mirroring
+# the Forgejo trigger policy for this public repo.
+on:
+  push:
+    branches: ['feature/**', 'fix/**', 'main']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # File-backed SQLite tests can be starved past the 5s production
+      # busy timeout on shared runners; the larger test-only wait keeps
+      # "database is locked" from masking a real assertion failure.
+      - name: test
+        env:
+          BREADTRACKER_BUSY_TIMEOUT_MS: "30000"
+        run: cargo test --workspace --locked
+
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: flutter toolchain
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+
+      - name: pub get
+        run: |
+          set -euo pipefail
+          cd app && flutter pub get
+
+      - name: analyze
+        run: |
+          set -euo pipefail
+          cd app && flutter analyze
+
+      # analyze and test do not need google-services.json; only a
+      # Gradle build does. Seed the committed prebuilt sqlite3 library
+      # into the native-assets hook cache (script verifies the pin
+      # against the resolved package).
+      - name: seed pinned sqlite3 native asset
+        run: bash tools/ci/sqlite3/seed.sh
+
+      - name: test
+        run: |
+          set -euo pipefail
+          cd app && flutter test
+
+      - name: restore runbook argv contract
+        run: |
+          set -euo pipefail
+          python3 scripts/check_restore_runbook.py packaging/Containerfile packaging/DEPLOY.md scripts/rehearse_restore.sh
+          python3 scripts/test_check_restore_runbook.py
+          python3 scripts/test_restore_assertion_control.py
+
+  # server/src/xp.rs and app/lib/rules.dart must agree on
+  # spec/xp_vectors.json; this job runs just those two tests side by
+  # side and refuses an empty or malformed vector file.
+  xp-vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: flutter toolchain
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+
+      - name: vector file is a non-empty list
+        run: python3 scripts/check_xp_vectors.py spec/xp_vectors.json
+
+      - name: server rules
+        run: cargo test --locked -p bread-tracker-server --lib -- xp::tests
+
+      - name: seed pinned sqlite3 native asset
+        run: |
+          set -euo pipefail
+          (cd app && flutter pub get >/dev/null)
+          bash tools/ci/sqlite3/seed.sh
+
+      - name: app rules
+        run: |
+          set -euo pipefail
+          cd app && flutter pub get >/dev/null && flutter test test/rules_test.dart
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build only; nothing is pushed or deployed.
+      - name: build image
+        run: |
+          set -euo pipefail
+          docker build -f packaging/Containerfile -t "ci-runner-bread-tracker:ci-${GITHUB_SHA}" .
+          docker image rm "ci-runner-bread-tracker:ci-${GITHUB_SHA}"
+
+      - name: restore runbook argv contract
+        run: |
+          set -euo pipefail
+          python3 scripts/check_restore_runbook.py packaging/Containerfile packaging/DEPLOY.md scripts/rehearse_restore.sh
+          python3 scripts/test_check_restore_runbook.py
+          python3 scripts/test_restore_assertion_control.py

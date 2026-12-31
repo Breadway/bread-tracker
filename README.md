@@ -131,3 +131,6 @@ and the optional Firebase push setup.
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+Third-party components and their licences are listed in
+[THIRD_PARTY.md](THIRD_PARTY.md).
